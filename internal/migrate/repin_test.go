@@ -72,15 +72,17 @@ func TestRepinMovesOnePinnedLibraryTogether(t *testing.T) {
 		t.Fatalf("repin blocked or untidy: %+v", plan.Manual)
 	}
 
-	for _, name := range []string{"pluto.toml", "go.mod", "go.sum"} {
-		if _, ok := plan.Writes[name]; !ok {
-			t.Fatalf("repin does not rewrite %s: %v", name, plan.Paths())
-		}
+	wantPaths := []string{"go.mod", "go.sum", "pluto.toml"}
+	if got := plan.Paths(); strings.Join(got, ",") !=
+		strings.Join(wantPaths, ",") {
+		t.Fatalf("repin touches %v, want only %v", got, wantPaths)
 	}
 
 	if err := Write(plan); err != nil {
 		t.Fatal(err)
 	}
+
+	assertLockMatchesManaged(t, root)
 
 	_, manifest, err := project.Discover(root)
 	if err != nil {
@@ -117,9 +119,27 @@ func TestRepinMovesOnePinnedLibraryTogether(t *testing.T) {
 
 func TestRepinBlocksOnHandEditedManagedFile(t *testing.T) {
 	root := pinnedApplication(t)
-	writeTree(t, root, map[string]string{
-		"internal/app/app.go": "package app\n\n// edited\n",
-	})
+	_, manifest, err := project.Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	name := ""
+
+	for _, candidate := range managedNames(t, manifest) {
+		if strings.HasSuffix(candidate, ".go") {
+			name = candidate
+
+			break
+		}
+	}
+
+	if name == "" {
+		t.Fatal("candidate application has no managed Go file")
+	}
+
+	edited := olderRenderOf(name, []byte(readTree(t, root, name)))
+	writeTree(t, root, map[string]string{name: string(edited)})
 
 	pinned := repinnedCore(t, root)
 	manifestBefore := readTree(t, root, "pluto.toml")
@@ -130,7 +150,7 @@ func TestRepinBlocksOnHandEditedManagedFile(t *testing.T) {
 	}
 
 	if len(plan.Manual) == 0 {
-		t.Skip("fixture has no managed app.go to edit")
+		t.Fatalf("hand edit of managed %s was not flagged", name)
 	}
 
 	if !plan.Blocked || Write(plan) == nil {
@@ -139,6 +159,53 @@ func TestRepinBlocksOnHandEditedManagedFile(t *testing.T) {
 
 	if readTree(t, root, "pluto.toml") != manifestBefore {
 		t.Fatal("blocked repin wrote pluto.toml")
+	}
+}
+
+// assertLockMatchesManaged checks every candidate-managed file is still
+// recorded, with its current digest, in the managed lock.
+func assertLockMatchesManaged(t *testing.T, root string) {
+	t.Helper()
+
+	_, manifest, err := project.Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lock, found, err := project.ReadLock(root)
+	if err != nil || !found {
+		t.Fatalf("lock missing: found=%v err=%v", found, err)
+	}
+
+	for _, name := range managedNames(t, manifest) {
+		if !lock.Matches(name, []byte(readTree(t, root, name))) {
+			t.Errorf("%s no longer recorded in %s", name, project.LockPath)
+		}
+	}
+}
+
+func TestRepinKeepsManagedLockEntries(t *testing.T) {
+	root := pinnedApplication(t)
+	assertLockMatchesManaged(t, root)
+
+	before := readTree(t, root, project.LockPath)
+	pinned := repinnedCore(t, root)
+
+	plan, err := Repin(root, pinned, []byte(repinCoreSum))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, rewritten := plan.Writes[project.LockPath]; rewritten {
+		t.Fatalf("repin rewrites the lock:\n%s", plan.Writes[project.LockPath])
+	}
+
+	if err := Write(plan); err != nil {
+		t.Fatal(err)
+	}
+
+	if readTree(t, root, project.LockPath) != before {
+		t.Fatal("repin changed the managed lock")
 	}
 }
 

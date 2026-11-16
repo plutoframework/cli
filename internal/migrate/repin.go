@@ -54,19 +54,20 @@ func Repin(root string, pinned project.BoundaryProfile, sums []byte) (
 		return nil, err
 	}
 
-	workspace := &Workspace{
-		Root:          root,
-		Options:       Options{Sources: pinned, Sums: sums},
-		plan:          plan,
-		lock:          lock,
-		pristineTests: map[string]bool{},
-	}
-
 	next := manifest
 	next.Boundary = pinned
 
 	if err := next.Validate(); err != nil {
 		return nil, fmt.Errorf("re-pinned manifest is invalid: %w", err)
+	}
+
+	workspace := &Workspace{
+		Root:          root,
+		Manifest:      next,
+		Options:       Options{Sources: pinned, Sums: sums},
+		plan:          plan,
+		lock:          lock,
+		pristineTests: map[string]bool{},
 	}
 
 	if err := repinManifest(workspace, pinned); err != nil {

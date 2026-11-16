@@ -186,6 +186,31 @@ After writing, migrate runs `go mod tidy` (when modules changed), OpenAPI
 generation, `pluto fmt`, `pluto architecture check` and `pluto vet`, and reports
 each result. A failed check fails the command; nothing is skipped or waived.
 
+Files from older scaffold versions are recognized as pristine: migrate embeds
+historical renders and a file matching any earlier scaffold counts as unedited.
+A scaffold file that was edited, and is not generated, is three-way merged
+(old scaffold, your file, new scaffold) with `git merge-file`; a clean merge is
+applied, and only real conflicts or merges that do not parse as Go become manual
+items. Generated sqlc output is kept with a note. Pristine scaffold tests that
+exercise removed scaffold APIs (for example the old `app.New` test) are deleted
+and reported. Authored files outside role directories get a concrete target in
+the ARCH602 message (role packages, or a declared `[[operations.query]]`). When
+`[memberships]` binds an app table, the framework migration `099_memberships.sql`
+is no longer rendered; in an existing app it is reported and never deleted.
+Generated RLS migrations get a `db/down` counterpart so up/down/up tests pass.
+
+Steps:
+
+- `010-published-to-candidate` (schema 10): requires explicit candidate sources
+  and multi tenancy; switching tenancy is not mechanical. Every declared operation
+  needs a typed behavior contract, which endpoint metadata cannot define, so supply
+  `--contracts`: a TOML file with `[[resources]]`, `[[operation_contracts]]`,
+  `[[effects]]`, `[[roles]]` (as in a blueprint) and `[[jobs]]` entries of `kind`
+  and `max_attempts`. Route-only feature flags block. Local credentials and OIDC
+  block while the candidate profile rejects them; the step re-checks them with the
+  candidate validator, so they become migratable when that support lands. Scaffold
+  tests specific to the published composition are removed while pristine.
+
 ### Re-pinning libraries
 
 An app already on the candidate profile keeps its `[boundary.pins]` until they
@@ -214,30 +239,11 @@ runs the same verification as migrate (`go mod tidy`, OpenAPI, `pluto fmt`,
 `pluto architecture check`, `pluto vet`), so `pluto vet` reports no ARCH607.
 `--repin` cannot be combined with `--to` or `--contracts`.
 
-Files from older scaffold versions are recognized as pristine: migrate embeds
-historical renders and a file matching any earlier scaffold counts as unedited.
-A scaffold file that was edited, and is not generated, is three-way merged
-(old scaffold, your file, new scaffold) with `git merge-file`; a clean merge is
-applied, and only real conflicts or merges that do not parse as Go become manual
-items. Generated sqlc output is kept with a note. Pristine scaffold tests that
-exercise removed scaffold APIs (for example the old `app.New` test) are deleted
-and reported. Authored files outside role directories get a concrete target in
-the ARCH602 message (role packages, or a declared `[[operations.query]]`). When
-`[memberships]` binds an app table, the framework migration `099_memberships.sql`
-is no longer rendered; in an existing app it is reported and never deleted.
-Generated RLS migrations get a `db/down` counterpart so up/down/up tests pass.
-
-Steps:
-
-- `010-published-to-candidate` (schema 10): requires explicit candidate sources
-  and multi tenancy; switching tenancy is not mechanical. Every declared operation
-  needs a typed behavior contract, which endpoint metadata cannot define, so supply
-  `--contracts`: a TOML file with `[[resources]]`, `[[operation_contracts]]`,
-  `[[effects]]`, `[[roles]]` (as in a blueprint) and `[[jobs]]` entries of `kind`
-  and `max_attempts`. Route-only feature flags block. Local credentials and OIDC
-  block while the candidate profile rejects them; the step re-checks them with the
-  candidate validator, so they become migratable when that support lands. Scaffold
-  tests specific to the published composition are removed while pristine.
+The network-gated test `TestCandidatePinnedRepin` applies a re-pin through
+`pluto vet`. It runs when `PLUTO_CLI_CANDIDATE_PINS=1` and the four
+`PLUTO_CLI_CANDIDATE_{AUTH,RBAC,CORE,JOBS}_REVISION` variables select the
+initial pins; `PLUTO_CLI_CANDIDATE_REPIN_CORE_REVISION` is the full commit of
+pluto-core to re-pin to, and the test is skipped without it.
 
 ## Machine identity
 

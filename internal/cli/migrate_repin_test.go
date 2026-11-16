@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,6 +152,11 @@ func TestMigrateRepinDryRunPrintsChangesAndWritesNothing(t *testing.T) {
 		}
 	}
 
+	if !strings.Contains(output, "Changes (3):") ||
+		strings.Contains(output, "managed.lock") {
+		t.Fatalf("dry run changes more than pins, go.mod, go.sum:\n%s", output)
+	}
+
 	after := snapshot(t, root)
 	if len(after) != len(before) {
 		t.Fatalf("dry run changed the file set")
@@ -283,5 +289,40 @@ func TestMigrateRepinRejectsUnsupportedApplications(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "uncommitted") {
 		t.Fatalf("dirty tree accepted: %v", err)
+	}
+}
+
+func TestMigrateRepinMissingModuleWritesNothing(t *testing.T) {
+	root := repinApplication(t)
+	before := snapshot(t, root)
+
+	missing := func(
+		_ context.Context,
+		profile project.BoundaryProfile,
+	) (project.BoundaryProfile, []byte, error) {
+		return profile, nil, errors.New(
+			"pluto-core/stores/postgres is not provided by commit " +
+				profile.CoreRevision,
+		)
+	}
+
+	output, err := invokeWith(
+		t, root, missing,
+		"--no-input", "migrate", "--repin",
+		"--candidate-core-revision", strings.Repeat("b", 40),
+	)
+	if err == nil || !strings.Contains(err.Error(), "not provided") {
+		t.Fatalf("commit missing a module accepted: %v\n%s", err, output)
+	}
+
+	after := snapshot(t, root)
+	if len(after) != len(before) {
+		t.Fatal("failed re-pin changed the file set")
+	}
+
+	for name, sum := range before {
+		if after[name] != sum {
+			t.Fatalf("failed re-pin modified %s", name)
+		}
 	}
 }
