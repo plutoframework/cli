@@ -186,6 +186,34 @@ After writing, migrate runs `go mod tidy` (when modules changed), OpenAPI
 generation, `pluto fmt`, `pluto architecture check` and `pluto vet`, and reports
 each result. A failed check fails the command; nothing is skipped or waived.
 
+### Re-pinning libraries
+
+An app already on the candidate profile keeps its `[boundary.pins]` until they
+are moved. `pluto migrate --to candidate` reports nothing to migrate there, so
+use `--repin` with the revision flags of the libraries to move; unnamed
+libraries keep their pins:
+
+```sh
+pluto --no-input migrate --repin --dry-run \
+  --candidate-core-revision <40-hex commit>
+pluto --no-input migrate --repin \
+  --candidate-core-revision <40-hex commit>
+```
+
+Each revision is resolved and verified exactly as at init and adoption (full
+hash, per-module versions, go.sum checksums, minimal version selection and the
+candidate API probe), covering the whole pin set, before anything is written.
+`pluto.toml` pins, go.mod requirements and go.sum change together, replaced
+checksums are dropped, and pristine managed files are regenerated; a
+hand-edited managed file blocks the plan like `pluto generate`. An unknown
+commit, a non-full hash, a commit missing a required module, an app on the
+published profile, or a library selected by a local source is rejected with
+nothing written. `--dry-run` prints the pin changes, changed paths and the diff
+of pluto.toml, go.mod and go.sum. Applying requires a clean Git tree and then
+runs the same verification as migrate (`go mod tidy`, OpenAPI, `pluto fmt`,
+`pluto architecture check`, `pluto vet`), so `pluto vet` reports no ARCH607.
+`--repin` cannot be combined with `--to` or `--contracts`.
+
 Files from older scaffold versions are recognized as pristine: migrate embeds
 historical renders and a file matching any earlier scaffold counts as unedited.
 A scaffold file that was edited, and is not generated, is three-way merged

@@ -20,6 +20,10 @@ type Options struct {
 	Version   string
 	terminal  func(io.Reader, io.Writer) bool
 	wizard    wizardRun
+
+	// pinner resolves and verifies candidate revisions; tests replace it
+	// to stay offline.
+	pinner pinFunc
 }
 
 // Execute returns 0 on success and 1 on all command/validation/tool errors.
@@ -50,6 +54,10 @@ func New(options Options) *cobra.Command {
 
 	if options.wizard == nil {
 		options.wizard = runTea
+	}
+
+	if options.pinner == nil {
+		options.pinner = pinCandidateProfile
 	}
 
 	if options.In == nil {
