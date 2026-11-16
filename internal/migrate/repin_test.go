@@ -119,6 +119,7 @@ func TestRepinMovesOnePinnedLibraryTogether(t *testing.T) {
 
 func TestRepinBlocksOnHandEditedManagedFile(t *testing.T) {
 	root := pinnedApplication(t)
+
 	_, manifest, err := project.Discover(root)
 	if err != nil {
 		t.Fatal(err)
