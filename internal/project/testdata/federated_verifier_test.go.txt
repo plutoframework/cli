@@ -252,3 +252,101 @@ func TestFederatedFetchGuard(t *testing.T) {
 		t.Fatal("public blocked")
 	}
 }
+
+// A tenant-bound audience cannot be produced by another tenant: the tenant id
+// is escaped, so the last colon always separates the audience from the
+// tenant, and an entry that is not bound to its own tenant is never admitted.
+func TestFederatedTenantAudience(t *testing.T) {
+	seen := map[string]string{}
+	for _, audience := range []string{"app", "app:x", "app:x:acme", "a:b"} {
+		for _, tenant := range []string{"acme", "x:acme", "x", "a:b", "b", "acme:x", "a b", "a+b"} {
+			got := tenantAudience(audience, tenant)
+			if other, taken := seen[got]; taken && other != tenant {
+				t.Fatalf("%q is the audience of tenants %q and %q", got, other, tenant)
+			}
+			seen[got] = tenant
+		}
+	}
+	if tenantAudience("app:x", "acme") == tenantAudience("app", "x:acme") {
+		t.Fatal("tenant ids with a colon collide")
+	}
+
+	acme := trustRow{id: "1", tenant: "acme", audience: tenantAudience("app", "acme"), subject: "repo:*", role: "r"}
+	globex := trustRow{id: "2", tenant: "globex", audience: tenantAudience("app", "globex"), subject: "repo:*", role: "r"}
+	forged := trustRow{id: "3", tenant: "acme", audience: tenantAudience("app", "globex"), subject: "repo:*", role: "r"}
+	tok := token{subject: "repo:a", audiences: []string{globex.audience}}
+
+	// A foreign entry that overlaps on the subject neither blocks nor
+	// captures: only the entry of the audience's tenant matches.
+	matches, err := admitting([]trustRow{acme, globex}, tok)
+	if err != nil || len(matches) != 1 || matches[0].tenant != "globex" {
+		t.Fatal(matches, err)
+	}
+	if _, err := admitting([]trustRow{acme}, tok); err == nil {
+		t.Fatal("another tenant's entry admitted the token")
+	}
+	// A row that is not bound to its own tenant never admits.
+	if _, err := admitting([]trustRow{forged}, tok); err == nil {
+		t.Fatal("an unbound entry admitted the token")
+	}
+	// Naming two tenants' audiences is ambiguous, never a choice.
+	both := token{subject: "repo:a", audiences: []string{acme.audience, globex.audience}}
+	if _, err := admitting([]trustRow{acme, globex}, both); err == nil || !strings.Contains(err.Error(), reasonAmbiguous) {
+		t.Fatal("a token naming two tenants was assigned", err)
+	}
+}
+
+// A key set is never used longer than ttl plus maxStale after its last
+// successful fetch, even while the issuer is down; the shared budget bounds
+// fetches over all issuers.
+func TestFederatedKeySetStalenessAndBudget(t *testing.T) {
+	is := newIssuer(t)
+	p1, _, _ := ed25519.GenerateKey(rand.Reader)
+	is.keys.Store([]any{edjwk("k1", p1)})
+
+	now := time.Now()
+	c := newJWKSCache()
+	c.client = is.srv.Client()
+	c.clock = func() time.Time { return now }
+	c.ttl = time.Minute
+	c.refetch = 10 * time.Second
+	c.maxStale = 5 * time.Minute
+	ctx := context.Background()
+
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The issuer goes away: the cached key keeps working for a while ...
+	is.srv.Close()
+	now = now.Add(3 * time.Minute)
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err != nil {
+		t.Fatal("a recent key set should survive a failed refresh", err)
+	}
+
+	// ... and not past the hard limit, however many refreshes fail.
+	now = now.Add(4 * time.Minute)
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err == nil {
+		t.Fatal("a withdrawn key was trusted past the maximum staleness")
+	}
+	now = now.Add(time.Hour)
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err == nil {
+		t.Fatal("a withdrawn key was trusted long after the limit")
+	}
+
+	// The shared budget spans issuers.
+	b := newJWKSCache()
+	b.clock = func() time.Time { return now }
+	b.burst = 3
+	for i := 0; i < 3; i++ {
+		if !b.allowFetch(now) {
+			t.Fatal("budget exhausted early", i)
+		}
+	}
+	if b.allowFetch(now) {
+		t.Fatal("the shared fetch budget did not bound fetches")
+	}
+	if !b.allowFetch(now.Add(2 * fetchBudgetWindow)) {
+		t.Fatal("the budget did not recover")
+	}
+}

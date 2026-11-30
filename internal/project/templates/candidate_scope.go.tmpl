@@ -19,6 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+{{- if .HasFederated}}
+	"strings"
+{{- end}}
 {{- if .HasProvision}}
 	"sync"
 {{- end}}
@@ -141,6 +144,12 @@ type Tx struct {
 	scopeTenant  Tenant
 	scopeSubject string
 	scopeJobs    *jobspostgres.Store
+{{- if .HasFederated}}
+
+	// scopeResource is the gate resource of the operation that opened the
+	// transaction; generated trust methods check it.
+	scopeResource string
+{{- end}}
 }
 
 // Tenant is the verified tenant this transaction is bound to.
@@ -203,7 +212,11 @@ func (d DB) within(
 				mode,
 				Tenant{scopeTenant: tenant},
 				e.scopeExecution.SubjectID(),
+{{- if .HasFederated}}
+				inResource(e.scopeResource, run),
+{{- else}}
 				run,
+{{- end}}
 			)
 		},
 	)
@@ -588,6 +601,48 @@ func machineState(err error) error {
 }
 {{- if .HasFederated}}
 
+// ErrTrustForbidden rejects a trust method called outside an operation on
+// the principal's declared admin resource. Validation requires every
+// operation on that resource to require the declared admin permission, and
+// the gate of the operation has already checked it before a Tx exists.
+var ErrTrustForbidden = fmt.Errorf(
+	"%w: trust administration is bound to its admin resource",
+	commonDomain.ErrForbidden,
+)
+
+// trustResources maps each federated principal to the admin resource of its
+// trust operations.
+var trustResources = map[string]string{
+{{- range .Manifest.Principals}}
+{{- if .Federated}}
+	{{q .ID}}: {{q .Federated.AdminResource}},
+{{- end}}
+{{- end}}
+}
+
+// inResource records the gate resource of the executing operation in the
+// transaction. Only generated code sets it, from the generated workflow.
+func inResource(
+	resource string,
+	run func(context.Context, Tx) error,
+) func(context.Context, Tx) error {
+	name, _, _ := strings.Cut(resource, ":")
+
+	return func(ctx context.Context, tx Tx) error {
+		tx.scopeResource = name
+
+		return run(ctx, tx)
+	}
+}
+
+// trustAllowed reports whether this transaction belongs to an operation on
+// the principal's admin resource.
+func (t Tx) trustAllowed(principal string) bool {
+	want, ok := trustResources[principal]
+
+	return ok && want != "" && t.scopeResource == want
+}
+
 // TrustInput is a federated trust entry to create. An empty Audience takes
 // the declared default; Subject and Claims are the match rules, exact or with
 // a trailing asterisk as prefix.
@@ -649,6 +704,10 @@ func (t Tx) CreateTrust(
 		return TrustEntry{}, ErrNoTenant
 	}
 
+	if !t.trustAllowed(principal) {
+		return TrustEntry{}, ErrTrustForbidden
+	}
+
 	entry, err := machinestore.CreateTrust(
 		ctx,
 		t.scopeTx,
@@ -667,6 +726,10 @@ func (t Tx) ListTrusts(
 ) ([]TrustEntry, error) {
 	if t.scopeTx == nil || t.scopeTenant.scopeTenant == "" {
 		return nil, ErrNoTenant
+	}
+
+	if !t.trustAllowed(principal) {
+		return nil, ErrTrustForbidden
 	}
 
 	stored, err := machinestore.ListTrusts(
@@ -695,6 +758,10 @@ func (t Tx) DeleteTrust(
 ) error {
 	if t.scopeTx == nil || t.scopeTenant.scopeTenant == "" {
 		return ErrNoTenant
+	}
+
+	if !t.trustAllowed(principal) {
+		return ErrTrustForbidden
 	}
 
 	return trustError(machinestore.DeleteTrust(

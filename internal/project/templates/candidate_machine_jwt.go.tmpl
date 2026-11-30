@@ -38,6 +38,9 @@ const (
 	maxTokenLifetime  = 24 * time.Hour
 	defaultJWKSTTL    = 10 * time.Minute
 	defaultRefetch    = 30 * time.Second
+	defaultMaxStale   = time.Hour
+	defaultFetchBurst = 30
+	fetchBudgetWindow = time.Minute
 	defaultLeeway     = 30 * time.Second
 	defaultFetchLimit = 5 * time.Second
 	minRSABits        = 2048
@@ -51,6 +54,7 @@ const (
 	reasonIssuer        = "untrusted_issuer"
 	reasonKey           = "unknown_key"
 	reasonKeyFetch      = "key_unavailable"
+	reasonOverflow      = "trust_overflow"
 	reasonSignature     = "bad_signature"
 	reasonExpired       = "expired"
 	reasonNotYetValid   = "not_yet_valid"
@@ -372,15 +376,22 @@ func (k jwk) parse() (signingKey, bool) {
 // issuer that a tenant registered is ever fetched, so an unauthenticated
 // caller cannot make the server contact an address of its choosing. Fetches
 // of one issuer are serialized and spaced by the refetch interval, so a
-// stream of tokens with unknown key ids cannot amplify into fetches.
+// stream of tokens with unknown key ids cannot amplify into fetches. A
+// separate budget bounds the fetches of all issuers together, so many
+// registered issuers (or the eviction of a per-issuer record) cannot raise
+// the total rate. A cached key set is never used longer than ttl plus maxStale
+// after its last successful fetch, whether or not the issuer is reachable.
 type jwksCache struct {
-	client  *http.Client
-	clock   func() time.Time
-	ttl     time.Duration
-	refetch time.Duration
+	client   *http.Client
+	clock    func() time.Time
+	ttl      time.Duration
+	refetch  time.Duration
+	maxStale time.Duration
+	burst    int
 
 	mutex   sync.Mutex
 	entries map[string]*jwksEntry
+	fetches []time.Time
 }
 
 type jwksEntry struct {
@@ -398,7 +409,34 @@ func newJWKSCache() *jwksCache {
 		ttl:     defaultJWKSTTL,
 		refetch: defaultRefetch,
 		entries: map[string]*jwksEntry{},
+
+		maxStale: defaultMaxStale,
+		burst:    defaultFetchBurst,
 	}
+}
+
+// allowFetch spends one unit of the shared fetch budget.
+func (c *jwksCache) allowFetch(now time.Time) bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	kept := c.fetches[:0]
+
+	for _, at := range c.fetches {
+		if now.Sub(at) < fetchBudgetWindow {
+			kept = append(kept, at)
+		}
+	}
+
+	c.fetches = kept
+
+	if len(c.fetches) >= c.burst {
+		return false
+	}
+
+	c.fetches = append(c.fetches, now)
+
+	return true
 }
 
 func (c *jwksCache) entry(issuer string) *jwksEntry {
@@ -447,6 +485,20 @@ func (e *jwksEntry) find(kid, alg string) (crypto.PublicKey, bool) {
 	return match, count == 1
 }
 
+// usable returns the key of a set whose age is still within ttl plus
+// maxStale. It is what a refresh that cannot happen falls back to.
+func (c *jwksCache) usable(
+	entry *jwksEntry,
+	now time.Time,
+	kid, alg string,
+) (crypto.PublicKey, bool) {
+	if entry.fetched.IsZero() || now.Sub(entry.fetched) >= c.ttl+c.maxStale {
+		return nil, false
+	}
+
+	return entry.find(kid, alg)
+}
+
 // key returns the verification key for a token of a trusted issuer.
 func (c *jwksCache) key(
 	ctx context.Context,
@@ -466,18 +518,26 @@ func (c *jwksCache) key(
 	// A refresh is allowed once per interval whatever triggers it, success
 	// or failure alike.
 	if !entry.attempted.IsZero() && now.Sub(entry.attempted) < c.refetch {
-		if key, ok := entry.find(kid, alg); ok {
+		if key, ok := c.usable(entry, now, kid, alg); ok {
 			return key, nil
 		}
 
 		return nil, reject(reasonKey)
 	}
 
+	if !c.allowFetch(now) {
+		if key, ok := c.usable(entry, now, kid, alg); ok {
+			return key, nil
+		}
+
+		return nil, reject(reasonKeyFetch)
+	}
+
 	entry.attempted = now
 
 	keys, err := c.fetch(ctx, issuer)
 	if err != nil {
-		if key, ok := entry.find(kid, alg); ok {
+		if key, ok := c.usable(entry, now, kid, alg); ok {
 			return key, nil
 		}
 

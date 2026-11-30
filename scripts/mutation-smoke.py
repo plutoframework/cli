@@ -603,8 +603,10 @@ mutations = [
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mutation_cases_device import cases as device_cases  # noqa: E402
+from mutation_cases_federated import cases as federated_cases  # noqa: E402
 
 mutations.extend(device_cases)
+mutations.extend(federated_cases)
 
 mutations.extend(
     [

@@ -12,14 +12,45 @@ func federatedFixture(t *testing.T) Manifest {
 	t.Helper()
 
 	m := machineFixture(t)
+	m.Roles[0].Permissions = append(
+		m.Roles[0].Permissions,
+		"gateways.manage",
+	)
+	m.Ports[len(m.Ports)-1].Methods = append(
+		m.Ports[len(m.Ports)-1].Methods,
+		"TrustList(scope.Execution) (models.Ack, error)",
+	)
 	m.Principals[0].Federated = &Federated{
-		Audience:   "https://gateways.example.test",
-		Issuers:    []string{"https://token.example.test"},
-		Roles:      []string{m.Roles[0].ID},
-		RoleColumn: "role",
+		Audience:        "https://gateways.example.test",
+		Issuers:         []string{"https://token.example.test"},
+		Roles:           []string{m.Roles[0].ID},
+		RoleColumn:      "role",
+		AdminPermission: "gateways.manage",
+		AdminResource:   "gateways.trust",
 	}
 
+	// The admin operation goes first so the tail of the operation list stays
+	// the enroll and heartbeat operations other tests index from the end.
+	m.Operations = append([]Operation{trustOperation(&m)}, m.Operations...)
+
 	return m
+}
+
+// trustOperation is a protected operation on the federated principal's trust
+// admin resource; a caller mutates it to break one rule at a time.
+func trustOperation(m *Manifest) Operation {
+	return Operation{
+		Group:          "gateways",
+		Action:         "TrustList",
+		Permission:     m.Principals[0].Federated.AdminPermission,
+		Idempotency:    "none",
+		Body:           BodyAuthored,
+		Resource:       m.Principals[0].Federated.AdminResource,
+		ResourcePolicy: "tenant",
+		Ports:          []string{"gateways.Registry"},
+		Response:       ResponseObject,
+		Output:         "gateways.Ack",
+	}
 }
 
 func TestFederatedManifestValidatesAndRoundTrips(t *testing.T) {
@@ -43,6 +74,8 @@ func TestFederatedManifestValidatesAndRoundTrips(t *testing.T) {
 
 	if got == nil || got.Audience != want.Audience ||
 		got.RoleColumn != want.RoleColumn ||
+		got.AdminPermission != want.AdminPermission ||
+		got.AdminResource != want.AdminResource ||
 		!slices.Equal(got.Roles, want.Roles) ||
 		!slices.Equal(got.Issuers, want.Issuers) {
 		t.Fatalf("federated declaration was lost: %+v", got)
@@ -114,6 +147,22 @@ func TestFederatedManifestRejections(t *testing.T) {
 		{"role column is the tenant column", func(m *Manifest) {
 			m.Principals[0].Federated.RoleColumn = "org_id"
 		}, "role_column must differ"},
+		{"admin permission missing", func(m *Manifest) {
+			m.Principals[0].Federated.AdminPermission = ""
+		}, "admin_permission"},
+		{"admin permission no role grants", func(m *Manifest) {
+			m.Principals[0].Federated.AdminPermission = "gateways.nobody"
+		}, "admin_permission"},
+		{"admin resource missing", func(m *Manifest) {
+			m.Principals[0].Federated.AdminResource = ""
+		}, "admin_resource"},
+		{"trust operation under a weaker permission", func(m *Manifest) {
+			m.Operations[0].Permission = "audit.read"
+		}, "trust admin resource"},
+		{"trust operation on an item of the resource", func(m *Manifest) {
+			m.Operations[0].Resource = "gateways.trust:item"
+			m.Operations[0].Permission = "audit.read"
+		}, "trust admin resource"},
 	}
 
 	for _, test := range cases {
@@ -198,6 +247,8 @@ func TestFederatedManagedRender(t *testing.T) {
 		`INSERT INTO \"gateways\" (\"org_id\", \"id\", \"public_key\", ` +
 			`\"state\", \"role\")`,
 		"FOR SHARE",
+		"AND audience = ANY($3)",
+		"if len(found) > maxTrustMatches {",
 		"ON CONFLICT DO NOTHING",
 		"func NewFederatedEnroller",
 	} {
@@ -221,6 +272,7 @@ func TestFederatedManagedRender(t *testing.T) {
 		"pluto_machine_trust_lookup",
 		"pluto_machine_federated_jtis",
 		"app.machine_trust_issuer",
+		"PRIMARY KEY (principal, issuer, jti)",
 	} {
 		if !strings.Contains(migration, want) {
 			t.Fatalf("federation migration misses %q", want)
@@ -232,6 +284,9 @@ func TestFederatedManagedRender(t *testing.T) {
 		"func (t Tx) CreateTrust(",
 		"func (t Tx) ListTrusts(",
 		"func (t Tx) DeleteTrust(",
+		"ErrTrustForbidden",
+		`"gateways.Gateway": "gateways.trust"`,
+		"return ok && want != \"\" && t.scopeResource == want",
 	} {
 		if !strings.Contains(scope, want) {
 			t.Fatalf("scope misses %q", want)

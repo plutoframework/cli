@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -226,7 +227,17 @@ type fedFixture struct {
 	issuer *fedIssuer
 	key    fedKey
 
+	// audience is what claims puts in the token: an entry's audience ends
+	// with its tenant, so the token names the tenant it is minted for.
+	audience string
+
 	jti atomic.Int64
+}
+
+// audienceOf is the audience an issuer puts in tokens for an org's entries
+// that name no audience of their own.
+func (f *fedFixture) audienceOf(org gwOrg) string {
+	return fedAudience + ":" + url.QueryEscape(org.tenant)
 }
 
 // fedSetup applies the migrations, starts a fake issuer with one key and
@@ -241,6 +252,7 @@ func fedSetup(t *testing.T) *fedFixture {
 		logs:      &fedLogs{},
 		events:    &fedEvents{},
 		issuer:    newFedIssuer(t),
+		audience:  fedAudience,
 	}
 
 	f.key = f.issuer.addKey(t, "k1")
@@ -265,7 +277,7 @@ func (f *fedFixture) claims(subject string) map[string]any {
 	return map[string]any{
 		"iss":         f.issuer.url(),
 		"sub":         subject,
-		"aud":         fedAudience,
+		"aud":         f.audience,
 		"jti":         fmt.Sprintf("jti-%d", f.jti.Add(1)),
 		"iat":         now.Unix(),
 		"nbf":         now.Add(-time.Minute).Unix(),
@@ -321,7 +333,8 @@ func fedDecode(t *testing.T, response *httptest.ResponseRecorder) fedAnswer {
 }
 
 // mustTrust admits subject (exact or prefix rule) from the fake issuer into
-// the org's tenant and returns the entry id.
+// the org's tenant and returns the entry id. Tokens minted afterwards name
+// the org's audience until a test changes it.
 func (f *fedFixture) mustTrust(
 	t *testing.T,
 	org gwOrg,
@@ -348,7 +361,31 @@ func (f *fedFixture) mustTrust(
 		t.Fatalf("trust entry has no id: %s", response.Body.String())
 	}
 
+	f.audience = f.audienceOf(org)
+
 	return id
+}
+
+// untrust deletes a trust entry of the org through the admin operation.
+func (f *fedFixture) untrust(t *testing.T, org gwOrg, id string) {
+	t.Helper()
+
+	body, _ := json.Marshal(map[string]string{"id": id})
+
+	f.expect(t, f.call("POST", "/api/gateways/trust/delete", string(body),
+		org.admin.session, org.tenant), 200)
+}
+
+// lastReason is the reason of the most recent event.
+func (f *fedFixture) lastReason(t *testing.T) string {
+	t.Helper()
+
+	events := f.events.all()
+	if len(events) == 0 {
+		t.Fatal("no event was emitted")
+	}
+
+	return events[len(events)-1].Reason
 }
 
 // machines counts the gateway rows of a tenant, whatever their state.

@@ -362,13 +362,16 @@ audience = "https://gateways.example.com"  # default audience of an entry
 issuers = ["https://token.actions.githubusercontent.com"]  # optional allowlist
 roles = ["viewer"]                         # declared [[roles]] an entry may assign
 role_column = "role"                       # nullable text column of the machine table
+admin_permission = "gateways.manage"       # gates trust administration
+admin_resource = "gateways.trust"          # gate resource of the trust operations
 ```
 
 - The declaration is validated before anything is generated: the audience is
   required, every issuer must be an absolute `https` URL without credentials,
   query or fragment, every role must be a declared `[[roles]]` id, the principal
-  must be tenant scoped, and the principal needs its `scope = "enroll"`
-  operation. Without the declaration the generated output is unchanged.
+  must be tenant scoped, the principal needs its `scope = "enroll"`
+  operation, and a declared role must grant `admin_permission`. Without the
+  declaration the generated output is unchanged (digest-tested).
 - The enroll operation serves both kinds of credential: a `plt_enr_` token is
   redeemed as before; anything else is treated as an external token, carried in
   the same `token` field. The shared attempt limiter counts both, so federated
@@ -379,19 +382,25 @@ role_column = "role"                       # nullable text column of the machine
   exact match or, with a trailing `*`, a prefix match, and a rule that matches
   everything is refused. Authored operations manage entries through the
   generated `tx.CreateTrust(ctx, principal, scope.TrustInput{...})`,
-  `tx.ListTrusts(ctx, principal)` and `tx.DeleteTrust(ctx, principal, id)`;
-  gate them with an admin permission as with any authored write. The tenant is
-  the transaction's, so no tenant lists, creates or deletes another's entries.
-  A machine table row is created by enrollment, so its other columns need
-  defaults, and authored SQL may not name `role_column` (ARCH612).
+  `tx.ListTrusts(ctx, principal)` and `tx.DeleteTrust(ctx, principal, id)`.
+  These work only inside an operation on `admin_resource` (else
+  `scope.ErrTrustForbidden`), and every operation on that resource must be a
+  protected user operation requiring `admin_permission`. The tenant is the
+  transaction's, so no tenant touches another's entries. A machine table row is created by enrollment, so its other columns
+  need defaults, and authored SQL may not name `role_column` (ARCH612).
+- An entry's audience is bound to its tenant: the named audience (or the
+  default), `:` and the query-escaped tenant id, as `ListTrusts` returns it.
+  The issuer puts it in `aud`, so no other tenant's entry can block or capture.
 - Enrollment reads the entries of the token's issuer through a lookup view and
   policy keyed to a transaction-local issuer setting, before any tenant is
-  known. A token must be admitted by the entries of exactly one tenant and one
-  role; a token two tenants admit is refused. Then, in one transaction of that
-  tenant, the entry is re-read under a share lock (an entry deleted a moment ago
-  is never honored), the token id (`jti`, required) is consumed so a replay is
-  refused on every replica, and the active machine is inserted with the entry's
-  role. Nothing about an entry is cached.
+  known, narrowed in SQL to the token's audiences (over 200 matches fails closed
+  as `trust_overflow`). A token must be admitted by the entries of exactly one
+  tenant and one role; one naming two admitting tenants is refused. Then, in one
+  transaction of that tenant, the entry is re-read under a share lock (an entry
+  deleted a moment ago is never honored), the token id (`jti`, required) is
+  consumed so a replay is refused on every replica and in every tenant, and the
+  active machine is inserted with the entry's role. Nothing about an entry is
+  cached.
 - The token is verified with the standard library: the algorithm must be RS256,
   ES256 or EdDSA (`none` and HMAC are refused), the key must be of that family,
   `exp` is required and at most 24 hours ahead, `nbf` and `iat` may not be in the
@@ -399,8 +408,9 @@ role_column = "role"                       # nullable text column of the machine
   keys come from the issuer's `/.well-known/openid-configuration` and its
   `jwks_uri`, fetched only for issuers a tenant registered, never through a
   redirect or to a loopback, private or link-local address, and cached. A new
-  `kid` triggers a refetch, at most once per interval for each issuer, so a flood
-  of unknown key ids cannot amplify into fetches.
+  `kid` triggers a refetch, at most once per interval per issuer and within a
+  shared per-minute budget, so unknown key ids cannot amplify into fetches. A
+  key set serves at most an hour past its TTL when refreshes fail.
 - Every attempt emits one `machine_federated_enroll` event with the outcome
   (`enrolled` or `rejected`), a stable reason, the issuer, subject, key id, trust
   entry, tenant, machine id and a hash prefix of the token id. The event is

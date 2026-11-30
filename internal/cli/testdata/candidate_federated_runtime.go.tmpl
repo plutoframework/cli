@@ -94,7 +94,7 @@ func TestFederatedRejections(t *testing.T) {
 		segments[0],
 		base64.RawURLEncoding.EncodeToString(
 			[]byte(`{"iss":"` + f.issuer.url() + `","sub":"repo:acme/x",` +
-				`"aud":"` + fedAudience + `","jti":"forged",` +
+				`"aud":"` + f.audience + `","jti":"forged",` +
 				`"exp":` + fmt.Sprint(f.clock.Now().Add(time.Minute).Unix()) +
 				`,"environment":"prod"}`),
 		),
@@ -215,19 +215,18 @@ func TestFederatedRejections(t *testing.T) {
 	}
 }
 
-// A token is admitted only by the entries of the tenant it matches; another
-// tenant's entry never enrolls into this tenant, and a token two tenants
-// admit is refused rather than assigned to one of them.
+// A token is admitted only by the entries of the tenant its audience names.
+// An entry's audience ends with its own tenant, so another tenant's entry,
+// however broad its rules, neither blocks nor captures this tenant's workloads.
 func TestFederatedTrustBelongsToItsTenant(t *testing.T) {
 	f := fedSetup(t)
 	acme := f.org(t, "acme-fed@example.test")
 	globex := f.org(t, "globex-fed@example.test")
 
-	f.mustTrust(t, globex, "repo:globex/*", nil)
+	globexEntry := f.mustTrust(t, globex, "repo:globex/*", nil)
 
+	// Only globex trusts this workload, and the token names globex.
 	_, public := gwKey(t)
-
-	// Only globex trusts this subject, so the machine lands in globex.
 	response := f.exchange(f.token(t, "repo:globex/edge"), public)
 	f.expect(t, response, 200)
 
@@ -237,25 +236,192 @@ func TestFederatedTrustBelongsToItsTenant(t *testing.T) {
 		t.Fatal("the machine was enrolled outside the trust entry's tenant")
 	}
 
-	// Acme has no entry for this subject, so globex's entry cannot admit it.
+	// Acme registers a rule that covers globex's workloads on the shared
+	// issuer. It does not block globex's enrollments ...
+	f.mustTrust(t, acme, "repo:globex/*", nil)
+	f.audience = f.audienceOf(globex)
+
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:globex/other"), second), 200)
+
+	globexMachines := f.machines(t, globex.tenant)
+	acmeMachines := f.machines(t, acme.tenant)
+
+	if globexMachines != "2" || acmeMachines != "0" {
+		t.Fatal("a foreign overlapping entry changed the outcome")
+	}
+
+	// ... and it does not capture them: without globex's own entry the token
+	// admits nowhere.
+	f.untrust(t, globex, globexEntry)
+
+	_, third := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:globex/third"), third), 401)
+
+	if f.machines(t, acme.tenant) != "0" {
+		t.Fatal("another tenant's entry captured a workload")
+	}
+
+	// An explicit audience cannot reach another tenant's workloads: the
+	// tenant marker is appended to whatever acme names.
+	acmeSteal := f.trust(acme, acme.admin.session, map[string]any{
+		"issuer":   f.issuer.url(),
+		"subject":  "repo:globex/*",
+		"role":     fedRole,
+		"audience": f.audienceOf(globex),
+	})
+	f.expect(t, acmeSteal, 200)
+
+	if strings.Contains(acmeSteal.Body.String(),
+		`"audience":"`+f.audienceOf(globex)+`"`) {
+		t.Fatal("an entry was stored with another tenant's audience")
+	}
+
+	_, fourth := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:globex/fourth"), fourth), 401)
+
+	if f.machines(t, acme.tenant) != "0" {
+		t.Fatal("an explicit audience captured another tenant's workload")
+	}
+
+	// Acme's own workloads name acme's audience.
+	f.audience = f.audienceOf(acme)
+
+	_, fifth := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:globex/edge"), fifth), 200)
+
+	if f.machines(t, acme.tenant) != "1" {
+		t.Fatal("acme's own entry did not admit acme's workload")
+	}
+
+	// A token that names both tenants while both admit it is ambiguous and
+	// enrolls nowhere: the exchange never chooses between tenants.
+	f.mustTrust(t, globex, "repo:globex/*", nil)
+
+	claims := f.claims("repo:globex/edge")
+	claims["aud"] = []string{f.audienceOf(acme), f.audienceOf(globex)}
+
+	_, sixth := gwKey(t)
+	f.expect(t, f.exchange(
+		f.issuer.sign(t, f.key, "ES256", claims), sixth,
+	), 401)
+
+	if f.lastReason(t) != "ambiguous_trust" ||
+		f.machines(t, acme.tenant) != "1" ||
+		f.machines(t, globex.tenant) != "2" {
+		t.Fatal("an ambiguous token was assigned to a tenant")
+	}
+}
+
+// A token id is spent once for the principal and issuer, not once per
+// tenant: a token redeemed in one tenant cannot be redeemed in another.
+func TestFederatedReplayIsGlobal(t *testing.T) {
+	f := fedSetup(t)
+	acme := f.org(t, "acme-replay@example.test")
+	globex := f.org(t, "globex-replay@example.test")
+
+	acmeEntry := f.mustTrust(t, acme, "repo:shared/*", nil)
+
+	claims := f.claims("repo:shared/edge")
+	claims["aud"] = []string{f.audienceOf(acme), f.audienceOf(globex)}
+	both := f.issuer.sign(t, f.key, "ES256", claims)
+
+	// Only acme trusts the workload when the token is first redeemed.
+	_, first := gwKey(t)
+	f.expect(t, f.exchange(both, first), 200)
+
+	// Later globex trusts it and acme withdraws: globex's entry is now the
+	// only match, yet the token was already spent.
+	f.mustTrust(t, globex, "repo:shared/*", nil)
+	f.untrust(t, acme, acmeEntry)
+
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(both, second), 401)
+
+	if f.lastReason(t) != "replayed" || f.machines(t, globex.tenant) != "0" {
+		t.Fatalf("a token spent in one tenant enrolled in another: %s",
+			f.lastReason(t))
+	}
+}
+
+// Many tenants trust one widely used issuer. The lookup is narrowed by the
+// token's audience, so other tenants' entries never hide this tenant's, and
+// should more entries than the bound share an audience the exchange fails
+// closed rather than looking at some of them.
+func TestFederatedSharedIssuerScale(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "scale-fed@example.test")
+	f.mustTrust(t, org, "repo:acme/*", nil)
+
+	insert := `INSERT INTO pluto_machine_trust ` +
+		`(tenant_id, id, principal, issuer, audience, subject_match, ` +
+		`claims, role) ` +
+		`SELECT $1::text || n::text, 'trust_' || $1::text || n::text, ` +
+		`$2::text, $3::text, ` +
+		`CASE WHEN $5::boolean THEN $4::text ` +
+		`ELSE $4::text || ':' || $1::text || n::text END, ` +
+		`'repo:acme/*', '{}', $6::text ` +
+		`FROM generate_series(1, $7::int) AS n`
+
+	// 250 entries of other tenants, each with its own audience.
+	if _, err := f.admin.Exec(
+		t.Context(), insert,
+		"bulk-", gwPrincipal, f.issuer.url(), fedAudience, false, fedRole,
+		250,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	_, public := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/edge"), public), 200)
+
+	if f.machines(t, org.tenant) != "1" {
+		t.Fatal("other tenants' entries hid the tenant's own")
+	}
+
+	// 201 entries sharing the token's audience exceed the bound.
+	if _, err := f.admin.Exec(
+		t.Context(), insert,
+		"flood-", gwPrincipal, f.issuer.url(), f.audienceOf(org), true,
+		fedRole, 201,
+	); err != nil {
+		t.Fatal(err)
+	}
+
 	_, second := gwKey(t)
 	f.expect(t, f.exchange(f.token(t, "repo:acme/edge"), second), 401)
 
-	if f.machines(t, acme.tenant) != "0" {
-		t.Fatal("another tenant's entry enrolled into acme")
+	if f.lastReason(t) != "trust_overflow" || f.machines(t, org.tenant) != "1" {
+		t.Fatalf("an overfull lookup did not fail closed: %s",
+			f.lastReason(t))
 	}
+}
 
-	// Once both tenants admit the same workload the exchange is ambiguous.
-	f.mustTrust(t, acme, "repo:globex/*", nil)
+// A key set is used for a bounded time after its last refresh: when the
+// issuer stops answering, a withdrawn key is not trusted indefinitely.
+func TestFederatedKeySetStaleness(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "stale-fed@example.test")
+	f.mustTrust(t, org, "repo:acme/*", nil)
+
+	_, first := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/one"), first), 200)
+
+	// The issuer goes away. Within the grace period the cached keys serve.
+	f.issuer.server.Close()
+	f.clock.Advance(30 * time.Minute)
+
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/two"), second), 200)
+
+	// Past the maximum staleness the key is no longer trusted.
+	f.clock.Advance(3 * time.Hour)
 
 	_, third := gwKey(t)
-	f.expect(t, f.exchange(f.token(t, "repo:globex/other"), third), 401)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/three"), third), 401)
 
-	acmeMachines := f.machines(t, acme.tenant)
-	globexMachines := f.machines(t, globex.tenant)
-
-	if acmeMachines != "0" || globexMachines != "1" {
-		t.Fatal("an ambiguous token was assigned to a tenant")
+	if f.lastReason(t) != "key_unavailable" {
+		t.Fatalf("stale keys: reason %s", f.lastReason(t))
 	}
 }
 
@@ -509,9 +675,10 @@ func TestFederatedTrustAdministration(t *testing.T) {
 		t.Fatal("a tenant deleted another tenant's entry")
 	}
 
-	// A viewer may list but not create or delete.
+	// Trust administration needs the admin permission throughout: a viewer
+	// may neither list, create nor delete.
 	viewer := f.member(t, acme, "viewer-admin@example.test", "viewer")
-	f.expect(t, list(acme, viewer.session), 200)
+	f.expect(t, list(acme, viewer.session), 403)
 	f.expect(t, f.trust(acme, viewer.session, map[string]any{
 		"issuer": f.issuer.url(), "subject": "repo:viewer/*", "role": fedRole,
 	}), 403)

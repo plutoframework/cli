@@ -1,14 +1,14 @@
 [[roles]]
 id = "admin"
 name = "Administrator"
-description = "Registers gateways and manages federated trust."
-permissions = ["gateways.manage", "gateways.view"]
+description = "Registers gateways and administers federated trust."
+permissions = ["gateways.manage"]
 
 [[roles]]
 id = "viewer"
 name = "Viewer"
-description = "Lists federated trust entries."
-permissions = ["gateways.view"]
+description = "Reads gateways; cannot administer federated trust."
+permissions = []
 
 [[tables]]
 group = "gateways"
@@ -44,6 +44,8 @@ replay_window = "2m"
 audience = "https://gateways.example.test"
 roles = ["viewer"]
 role_column = "role"
+admin_permission = "gateways.manage"
+admin_resource = "gateways.trust"
 
 [[ports]]
 id = "gateways.Registry"
@@ -202,7 +204,7 @@ output = "gateways.Trust"
 [[operations]]
 group = "gateways"
 action = "TrustList"
-permission = "gateways.view"
+permission = "gateways.manage"
 idempotency = "none"
 body = "authored"
 resource = "gateways.trust"

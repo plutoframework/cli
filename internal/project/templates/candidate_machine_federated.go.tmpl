@@ -38,6 +38,10 @@ const (
 	maxTrustText    = 255
 	maxTrustMatches = 200
 
+	// maxTrustAudience bounds a stored audience: the entry's audience plus
+	// the tenant marker.
+	maxTrustAudience = 2 * maxTrustText
+
 	maxFederatedIssuer = 512
 )
 
@@ -117,6 +121,12 @@ type FederatedOptions struct {
 	KeyTTL  time.Duration
 	Refetch time.Duration
 
+	// MaxStale is how long past KeyTTL a key set is still used when it
+	// cannot be refreshed; FetchBurst caps the fetches of all issuers
+	// together per minute.
+	MaxStale   time.Duration
+	FetchBurst int
+
 	// Leeway is the accepted clock skew of exp, nbf and iat.
 	Leeway time.Duration
 
@@ -171,6 +181,14 @@ func (e *FederatedEnroller) Configure(options FederatedOptions) {
 
 	if options.Refetch > 0 {
 		e.jwks.refetch = options.Refetch
+	}
+
+	if options.MaxStale > 0 {
+		e.jwks.maxStale = options.MaxStale
+	}
+
+	if options.FetchBurst > 0 {
+		e.jwks.burst = options.FetchBurst
 	}
 
 	if options.Leeway > 0 {
@@ -282,6 +300,22 @@ func (r trustRow) hasAudience(tok token) bool {
 	return slices.Contains(tok.audiences, r.audience)
 }
 
+// tenantBound reports whether the entry's audience ends with its own
+// tenant's marker. Entries are created that way; this is a second line of
+// defense for a row written by anything else.
+func (r trustRow) tenantBound() bool {
+	return strings.HasSuffix(r.audience, ":"+url.QueryEscape(r.tenant))
+}
+
+// tenantAudience binds an audience to a tenant. The tenant id is
+// query-escaped, so it never contains a colon and the last colon always
+// separates the audience from the tenant: no two tenants can produce the
+// same value, and a tenant can never register an audience that the issuer
+// signs for another tenant's workloads.
+func tenantAudience(audience, tenant string) string {
+	return audience + ":" + url.QueryEscape(tenant)
+}
+
 // exchange verifies the external token against the tenants' trust entries and
 // enrolls the machine in the tenant of the one entry that admits it.
 func (e *FederatedEnroller) exchange(
@@ -315,13 +349,9 @@ func (e *FederatedEnroller) exchange(
 		return none, reject(reasonIssuer)
 	}
 
-	rows, err := e.trustRows(ctx, event.Principal, tok.issuer)
+	rows, err := e.trustRows(ctx, event.Principal, tok)
 	if err != nil {
 		return none, err
-	}
-
-	if len(rows) == 0 {
-		return none, reject(reasonIssuer)
 	}
 
 	// Every check that can only reject runs before the key set is fetched,
@@ -365,13 +395,15 @@ func (e *FederatedEnroller) verifyToken(ctx context.Context, tok token) error {
 }
 
 // admitting returns the entries of one tenant and role that admit the token.
-// A token that two tenants (or two roles) admit is ambiguous and rejected:
-// the exchange never chooses between tenants.
+// An entry's audience is bound to its tenant (see tenantAudience), so only
+// the tenant the issuer minted the token for can be matched. A token that
+// still matches two tenants (it names both audiences) or two roles is
+// ambiguous and rejected: the exchange never chooses between them.
 func admitting(rows []trustRow, tok token) ([]trustRow, error) {
 	var audience, matches []trustRow
 
 	for _, row := range rows {
-		if row.hasAudience(tok) {
+		if row.hasAudience(tok) && row.tenantBound() {
 			audience = append(audience, row)
 		}
 	}
@@ -399,12 +431,16 @@ func admitting(rows []trustRow, tok token) ([]trustRow, error) {
 	return matches, nil
 }
 
-// trustRows reads the entries of an issuer through the security-invoker view
-// admitted by the transaction-local issuer setting, before any tenant is
-// known. It returns only the columns the exchange needs.
+// trustRows reads the entries of an issuer that carry one of the token's
+// audiences, through the security-invoker view admitted by the
+// transaction-local issuer setting, before any tenant is known. Narrowing by
+// audience in SQL keeps the read independent of how many tenants share a
+// widely used issuer; should more entries than the bound still match, the
+// exchange fails closed instead of ignoring some of them.
 func (e *FederatedEnroller) trustRows(
 	ctx context.Context,
-	principal, issuer string,
+	principal string,
+	tok token,
 ) ([]trustRow, error) {
 	tx, err := e.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -413,7 +449,24 @@ func (e *FederatedEnroller) trustRows(
 
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 
-	if _, err := tx.Exec(ctx, trustSetting, issuer); err != nil {
+	if _, err := tx.Exec(ctx, trustSetting, tok.issuer); err != nil {
+		return nil, err
+	}
+
+	var known int
+
+	err = tx.QueryRow(
+		ctx,
+		`SELECT 1 FROM pluto_machine_trust_lookup `+
+			`WHERE principal = $1 AND issuer = $2 LIMIT 1`,
+		principal,
+		tok.issuer,
+	).Scan(&known)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, reject(reasonIssuer)
+	}
+
+	if err != nil {
 		return nil, err
 	}
 
@@ -421,11 +474,12 @@ func (e *FederatedEnroller) trustRows(
 		ctx,
 		`SELECT id, tenant_id, issuer, audience, subject_match, claims, role `+
 			`FROM pluto_machine_trust_lookup `+
-			`WHERE principal = $1 AND issuer = $2 `+
-			`ORDER BY tenant_id, id LIMIT $3`,
+			`WHERE principal = $1 AND issuer = $2 AND audience = ANY($3) `+
+			`ORDER BY tenant_id, id LIMIT $4`,
 		principal,
-		issuer,
-		maxTrustMatches,
+		tok.issuer,
+		tok.audiences,
+		maxTrustMatches+1,
 	)
 	if err != nil {
 		return nil, err
@@ -454,7 +508,15 @@ func (e *FederatedEnroller) trustRows(
 		found = append(found, row)
 	}
 
-	return found, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(found) > maxTrustMatches {
+		return nil, reject(reasonOverflow)
+	}
+
+	return found, nil
 }
 
 // redeem binds the key in one transaction of the entry's tenant: it re-reads
@@ -563,7 +625,11 @@ func liveTrust(
 }
 
 // consumeTokenID records the token id for the life of the token, so a
-// replayed token is rejected on every replica.
+// replayed token is rejected on every replica. The id is unique per
+// principal and issuer across all tenants: the table's key leaves the tenant
+// out, and a conflict is detected even with another tenant's row, which this
+// transaction cannot see. A token redeemed in one tenant cannot be redeemed
+// in another.
 func consumeTokenID(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -640,7 +706,10 @@ func clip(value string) string {
 	return value
 }
 
-// TrustInput is a trust entry to create.
+// TrustInput is a trust entry to create. Audience is the audience base; the
+// stored audience, which the issuer must put in its tokens, is the base
+// followed by the tenant marker (see tenantAudience) and is returned in the
+// TrustEntry.
 type TrustInput struct {
 	Issuer   string
 	Audience string
@@ -744,6 +813,13 @@ func CreateTrust(
 	input, err := input.validate(config)
 	if err != nil {
 		return TrustEntry{}, err
+	}
+
+	input.Audience = tenantAudience(input.Audience, tenant)
+	if len(input.Audience) > maxTrustAudience {
+		return TrustEntry{}, trustError(
+			"audience must be 1 to %d characters", maxTrustText,
+		)
 	}
 
 	var count int

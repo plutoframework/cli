@@ -118,8 +118,10 @@ Authored seams (candidate): declare, then write only authored role files.
   token goes in the enroll operation's `token` field) plus its own ed25519
   key. Tenant and role come from a per-tenant trust entry, never the request.
   Manage entries in authored operations with `tx.CreateTrust`, `tx.ListTrusts`
-  and `tx.DeleteTrust`; gate them with an admin permission. Authored SQL may
-  not name the principal's `role_column`.
+  and `tx.DeleteTrust`; they work only in operations on the declared
+  `admin_resource`, which must all require `admin_permission`. An entry's
+  audience ends with its tenant, so tokens must name it. Authored SQL may not
+  name the principal's `role_column`.
 {{- end}}
 {{- end}}
 - Authored write endpoints: an authored `write = true` operation with an

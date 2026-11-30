@@ -21,11 +21,16 @@ import (
 //	issuers = ["https://token.actions.githubusercontent.com"]
 //	roles = ["gateway"]
 //	role_column = "role"
+//	admin_permission = "gateways.manage"
+//	admin_resource = "gateways.trust"
 //
 // The declaration is the policy envelope. The concrete trust entries (issuer,
 // audience, subject and claim rules, role) are per-tenant rows of a generated
-// forced-RLS table, created, listed and deleted by authored operations
-// through the generated Tx methods.
+// forced-RLS table, created, listed and deleted through the generated Tx
+// methods. Those methods work only inside an operation bound to the declared
+// admin resource, and validation requires every operation on that resource to
+// be gated by the declared admin permission, so trust administration cannot
+// be exposed under a weaker gate.
 
 const (
 	maxFederatedRoles   = 16
@@ -51,6 +56,15 @@ type Federated struct {
 	// RoleColumn is the machine table column that receives the role of the
 	// trust entry that admitted the machine. Only generated code writes it.
 	RoleColumn string `toml:"role_column"`
+
+	// AdminPermission is the user permission that gates trust
+	// administration. A declared role must grant it.
+	AdminPermission string `toml:"admin_permission"`
+
+	// AdminResource is the gate resource of the operations that create, list
+	// and delete trust entries. The generated Tx methods refuse any other
+	// resource; every operation on it must require AdminPermission.
+	AdminResource string `toml:"admin_resource"`
 }
 
 // IsFederated reports a principal that accepts federated enrollment.
@@ -125,7 +139,41 @@ func (p Principal) validateFederated(m Manifest, table Table) error {
 		return err
 	}
 
+	if err := federated.validateAdmin(m); err != nil {
+		return err
+	}
+
 	return p.validateRoleColumn(table)
+}
+
+// validateAdmin checks the gate of trust administration: the permission is a
+// real user permission some role grants, and the resource is a plain
+// dotted id that is not a resource of another feature.
+func (f Federated) validateAdmin(m Manifest) error {
+	granted := false
+
+	for _, role := range m.Roles {
+		if slices.Contains(role.Permissions, f.AdminPermission) {
+			granted = true
+		}
+	}
+
+	if f.AdminPermission == "" || !granted {
+		return fmt.Errorf(
+			"federated admin_permission %q must be a permission granted by "+
+				"a declared role",
+			f.AdminPermission,
+		)
+	}
+
+	if !machinePermission.MatchString(f.AdminResource) {
+		return fmt.Errorf(
+			"federated admin_resource %q must be a dotted lowercase id",
+			f.AdminResource,
+		)
+	}
+
+	return nil
 }
 
 func (f Federated) validateIssuers() error {
@@ -224,6 +272,61 @@ func validateFederatedEnrollment(m Manifest, enrolled map[string]string) error {
 				"principal %s declares federated enrollment but has no "+
 					"scope = \"enroll\" operation to serve it",
 				principal.ID,
+			)
+		}
+	}
+
+	return validateTrustAdministration(m)
+}
+
+// validateTrustAdministration requires every operation on a federated
+// principal's admin resource to be an ordinary protected user operation
+// gated by the declared admin permission. The generated Tx trust methods are
+// usable only on that resource, so this is what makes the admin permission
+// the gate of trust administration.
+func validateTrustAdministration(m Manifest) error {
+	resources := map[string]string{}
+
+	for _, principal := range m.Principals {
+		if !principal.IsFederated() {
+			continue
+		}
+
+		federated := principal.Federated
+
+		if other, taken := resources[federated.AdminResource]; taken {
+			return fmt.Errorf(
+				"principals %s and %s share admin_resource %q",
+				other,
+				principal.ID,
+				federated.AdminResource,
+			)
+		}
+
+		resources[federated.AdminResource] = principal.ID
+	}
+
+	for _, operation := range m.Operations {
+		resource, _, _ := strings.Cut(operation.Resource, ":")
+
+		owner, trust := resources[resource]
+		if !trust {
+			continue
+		}
+
+		principal, _ := m.PrincipalByID(owner)
+
+		if operation.Public || operation.Scope != "" ||
+			operation.isMachine() ||
+			operation.Permission != principal.Federated.AdminPermission {
+			return fmt.Errorf(
+				"operation %s is on the trust admin resource %q of %s: it "+
+					"must be a protected user operation requiring "+
+					"permission %q",
+				operation.ID(),
+				resource,
+				owner,
+				principal.Federated.AdminPermission,
 			)
 		}
 	}
