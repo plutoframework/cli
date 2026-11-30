@@ -6,8 +6,9 @@ import (
 	"testing"
 )
 
-// requireSQLC fails when sqlc is absent, because ARCH612 fails closed, and
-// skips when it is installed but cannot run outside the repository.
+// requireSQLC fails when sqlc is absent or cannot run outside the repository,
+// because ARCH612 fails closed and the candidate profile treats every missing
+// prerequisite as fatal.
 func requireSQLC(t *testing.T) {
 	t.Helper()
 
@@ -22,7 +23,7 @@ func requireSQLC(t *testing.T) {
 	probe.Dir = t.TempDir()
 
 	if out, err := probe.CombinedOutput(); err != nil {
-		t.Skipf(
+		t.Fatalf(
 			"sqlc at %s is not runnable outside the repository "+
 				"(unresolved version-manager shim?): %v: %s",
 			path, err, strings.TrimSpace(string(out)),
