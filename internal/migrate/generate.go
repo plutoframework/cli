@@ -92,6 +92,10 @@ func generate(root string, adopt bool) (*Plan, error) {
 		return nil, err
 	}
 
+	if err := retireLegacyFactory(workspace); err != nil {
+		return nil, err
+	}
+
 	if err := refreshDocuments(workspace, manifest); err != nil {
 		return nil, err
 	}
@@ -318,6 +322,39 @@ func refreshDocuments(w *Workspace, m project.Manifest) error {
 				"seams, pluto generate) and update by hand",
 		})
 	}
+
+	return nil
+}
+
+// retireLegacyFactory plans the removal of the single-file runtime factory
+// earlier CLIs generated. The root factory and the group shards replace it.
+// An unedited copy is deleted; a hand-edited one blocks the plan like any
+// other managed file.
+func retireLegacyFactory(w *Workspace) error {
+	if w.Manifest.Boundary.Mode != "candidate" {
+		return nil
+	}
+
+	name := project.CandidateLegacyFactory
+
+	current, exists, err := w.Read(name)
+	if err != nil || !exists {
+		return err
+	}
+
+	if w.adopt || w.lock.Matches(name, current) {
+		return w.Delete(name)
+	}
+
+	w.Manual(Item{
+		Path: name,
+		Line: 1,
+		Reason: "retired single-file runtime factory was edited by hand; " +
+			"the factory is now split into a root file and one shard per " +
+			"group",
+		Action: "move the change into pluto.toml or an authored file, " +
+			"delete this file and rerun pluto generate",
+	})
 
 	return nil
 }

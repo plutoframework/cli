@@ -233,9 +233,7 @@ func inspectEntryBoundaries(
 					selector.Sel.Name == "NewWorker" &&
 					relative != "internal/app/worker_runtime_gen.go" &&
 					(m.Boundary.Mode != "candidate" ||
-						relative != "internal/app/"+
-							"candidate_operations_gen.go" ||
-
+						!isCandidateFactory(relative) ||
 						!managed[relative]) &&
 
 					!worker {

@@ -226,7 +226,10 @@ func assertPathResourceBinding(t *testing.T, root string) {
 	t.Helper()
 
 	runtime, err := os.ReadFile(
-		filepath.Join(root, "internal/app/candidate_operations_gen.go"),
+		filepath.Join(
+			root,
+			"internal/app/candidate_operations_gateways_gen.go",
+		),
 	)
 	if err != nil {
 		t.Fatal(err)

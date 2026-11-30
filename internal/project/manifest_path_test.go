@@ -72,7 +72,9 @@ func TestPathParamWriteGeneration(t *testing.T) {
 			t.Errorf("the gate is not bound to the path resource:\n%s", gate)
 		}
 
-		runtime := string(files["internal/app/candidate_operations_gen.go"])
+		runtime := string(
+			files["internal/app/candidate_operations_audit_gen.go"],
+		)
 		if !strings.Contains(
 			runtime,
 			`candidateTenantResourceID("audit.events")`,

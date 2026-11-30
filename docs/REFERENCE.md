@@ -164,7 +164,22 @@ registries reference explicit constructors; there is no magic init, raw replacem
 of custom code, service locator or global mutable app state. Repeated additions in
 the same/different groups work; conflicts leave authored files unchanged. One group
 or artifact approaching 1,000 lines needs deliberate splitting; the generator does
-not compact code to evade the limit. This version has no metadata-edit/regenerate
+not compact code to evade the limit. `pluto.toml` is the one exception: it
+declares every contract of the application in one file and is exempt from the
+line limit.
+
+In the candidate profile the runtime factory is sharded so no one file grows
+with the whole application. `internal/app/candidate_runtime_gen.go` holds the
+`CandidateOperations` and `CandidateRuntime` types, the constructor and the
+shared dependencies. Each operation group has its own managed file,
+`internal/app/candidate_operations_<group>_gen.go`, with one builder the root
+calls. Every shard is recorded in `.pluto/managed.lock`, is a managed
+capability owner for `pluto architecture check`, may construct workers like the
+root, and is refused as a hand edit like any generated file. The line limit is
+measured on each shard after formatting; a group whose shard is still too large
+fails generation with an error naming the group and the shard path. Projects
+generated before sharding regenerate into shards with `pluto generate`, which
+also deletes the old single `candidate_operations_gen.go` factory. This version has no metadata-edit/regenerate
 command or endpoint deletion workflow: restore metadata/contracts before adding,
 or deliberately take ownership and migrate the generator boundary.
 
