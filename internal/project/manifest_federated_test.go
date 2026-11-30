@@ -303,8 +303,9 @@ func TestFederatedManagedRender(t *testing.T) {
 		"func (t Tx) ListTrusts(",
 		"func (t Tx) DeleteTrust(",
 		"ErrTrustForbidden",
-		`"gateways.Gateway": "gateways.trust"`,
-		"return ok && want != \"\" && t.scopeResource == want",
+		"machinestore.TrustAdminAllowed(principal, t.scopeResource)",
+		"if !t.trustAllowed(principal) {\n\t\treturn TrustEntry{}, ErrTrustForbidden",
+		"if !t.trustAllowed(principal) {\n\t\treturn nil, ErrTrustForbidden",
 	} {
 		if !strings.Contains(scope, want) {
 			t.Fatalf("scope misses %q", want)

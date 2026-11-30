@@ -39,7 +39,9 @@ const (
 	defaultJWKSTTL    = 10 * time.Minute
 	defaultRefetch    = 30 * time.Second
 	defaultMaxStale   = time.Hour
-	defaultFetchBurst = 30
+	defaultFetchBurst = 120
+	defaultTenantBurst = 10
+	maxTenantBudgets  = 1024
 	fetchBudgetWindow = time.Minute
 	defaultLeeway     = 30 * time.Second
 	jtiMargin         = time.Minute
@@ -380,7 +382,8 @@ func (k jwk) parse() (signingKey, bool) {
 // stream of tokens with unknown key ids cannot amplify into fetches. A
 // separate budget bounds the fetches of all issuers together, so many
 // registered issuers (or the eviction of a per-issuer record) cannot raise
-// the total rate. A cached key set is never used longer than ttl plus maxStale
+// the total rate. Each tenant also has its own share of that budget, so one
+// tenant registering many issuers cannot use up the fetches of the others. A cached key set is never used longer than ttl plus maxStale
 // after its last successful fetch, whether or not the issuer is reachable.
 type jwksCache struct {
 	client   *http.Client
@@ -390,9 +393,13 @@ type jwksCache struct {
 	maxStale time.Duration
 	burst    int
 
-	mutex   sync.Mutex
-	entries map[string]*jwksEntry
-	fetches []time.Time
+	// tenantBurst is one tenant's share of burst per minute.
+	tenantBurst int
+
+	mutex    sync.Mutex
+	entries  map[string]*jwksEntry
+	fetches  []time.Time
+	byTenant map[string][]time.Time
 }
 
 type jwksEntry struct {
@@ -413,29 +420,55 @@ func newJWKSCache() *jwksCache {
 
 		maxStale: defaultMaxStale,
 		burst:    defaultFetchBurst,
+
+		tenantBurst: defaultTenantBurst,
+		byTenant:    map[string][]time.Time{},
 	}
 }
 
-// allowFetch spends one unit of the shared fetch budget.
-func (c *jwksCache) allowFetch(now time.Time) bool {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
+// recent drops the fetches that left the budget window.
+func recent(times []time.Time, now time.Time) []time.Time {
+	kept := times[:0]
 
-	kept := c.fetches[:0]
-
-	for _, at := range c.fetches {
+	for _, at := range times {
 		if now.Sub(at) < fetchBudgetWindow {
 			kept = append(kept, at)
 		}
 	}
 
-	c.fetches = kept
+	return kept
+}
 
-	if len(c.fetches) >= c.burst {
+// allowFetch spends one unit of the shared fetch budget and of the share of
+// the tenant whose entry the token matched. Both must have room.
+func (c *jwksCache) allowFetch(now time.Time, tenant string) bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	c.fetches = recent(c.fetches, now)
+	share := recent(c.byTenant[tenant], now)
+
+	if len(c.fetches) >= c.burst || len(share) >= c.tenantBurst {
+		c.byTenant[tenant] = share
+
 		return false
 	}
 
+	if _, known := c.byTenant[tenant]; !known &&
+		len(c.byTenant) >= maxTenantBudgets {
+		for name, times := range c.byTenant {
+			if len(recent(times, now)) == 0 {
+				delete(c.byTenant, name)
+			}
+		}
+
+		if len(c.byTenant) >= maxTenantBudgets {
+			return false
+		}
+	}
+
 	c.fetches = append(c.fetches, now)
+	c.byTenant[tenant] = append(share, now)
 
 	return true
 }
@@ -503,7 +536,7 @@ func (c *jwksCache) usable(
 // key returns the verification key for a token of a trusted issuer.
 func (c *jwksCache) key(
 	ctx context.Context,
-	issuer, kid, alg string,
+	issuer, kid, alg, tenant string,
 ) (crypto.PublicKey, error) {
 	entry := c.entry(issuer)
 
@@ -526,7 +559,7 @@ func (c *jwksCache) key(
 		return nil, reject(reasonKey)
 	}
 
-	if !c.allowFetch(now) {
+	if !c.allowFetch(now, tenant) {
 		if key, ok := c.usable(entry, now, kid, alg); ok {
 			return key, nil
 		}

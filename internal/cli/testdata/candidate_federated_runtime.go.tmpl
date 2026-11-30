@@ -656,15 +656,26 @@ func TestFederatedTrustAdministration(t *testing.T) {
 	}
 
 	// A member of one tenant cannot name another tenant.
-	f.expect(t, list(globex, acme.admin.session), 401)
-	f.expect(t, f.trust(globex, acme.admin.session, map[string]any{
+	// A missing membership is refused as 401 or 403, as in the sibling
+	// fixtures; either way nothing is read or written.
+	refused := func(response *httptest.ResponseRecorder) {
+		t.Helper()
+
+		if response.Code != 401 && response.Code != 403 {
+			t.Fatalf("non-member status=%d want 401 or 403 %s",
+				response.Code, response.Body.String())
+		}
+	}
+
+	refused(list(globex, acme.admin.session))
+	refused(f.trust(globex, acme.admin.session, map[string]any{
 		"issuer": f.issuer.url(), "subject": "repo:intruder/*",
 		"role": fedRole,
-	}), 401)
+	}))
 
 	remove, _ := json.Marshal(map[string]string{"id": globexEntry})
-	f.expect(t, f.call("POST", "/api/gateways/trust/delete", string(remove),
-		acme.admin.session, globex.tenant), 401)
+	refused(f.call("POST", "/api/gateways/trust/delete", string(remove),
+		acme.admin.session, globex.tenant))
 
 	// Another tenant's id inside one's own tenant is simply not found.
 	f.expect(t, f.call("POST", "/api/gateways/trust/delete", string(remove),

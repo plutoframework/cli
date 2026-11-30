@@ -12,7 +12,9 @@ import (
 // rendered before federated enrollment existed. The digests in
 // testdata/non_federated_digests.txt were taken from the generator at the
 // commit that preceded the feature, for the files whose templates the feature
-// touches: the scope package, the composition and the machine files.
+// touches: the scope package, the composition and the machine files. They
+// were reproduced from a `git archive` of base commit 4fd7aa7: rendering the
+// same two fixtures there yields every line of the file.
 func TestNonFederatedOutputIsByteIdentical(t *testing.T) {
 	data, err := os.ReadFile("testdata/non_federated_digests.txt")
 	if err != nil {

@@ -409,8 +409,8 @@ admin_resource = "gateways.trust"          # gate resource of the trust operatio
   `jwks_uri`, fetched only for issuers a tenant registered, never through a
   redirect or to a loopback, private or link-local address, and cached. A new
   `kid` triggers a refetch, at most once per interval per issuer and within a
-  shared per-minute budget, so unknown key ids cannot amplify into fetches. A
-  key set serves at most an hour past its TTL when refreshes fail.
+  shared per-minute budget with per-tenant shares, so unknown key ids cannot
+  amplify into fetches. A key set serves at most an hour past its TTL.
 - Every attempt emits one `machine_federated_enroll` event with the outcome
   (`enrolled` or `rejected`), a stable reason, the issuer, subject, key id, trust
   entry, tenant, machine id and a hash prefix of the token id. The event is

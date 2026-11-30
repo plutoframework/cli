@@ -266,27 +266,7 @@ type CandidateRuntime struct {
 `,
 	)
 
-	if m.HasFederated() {
-		source.WriteString(
-			`	candidateRuntimeFederation *machineauth.FederatedEnroller
-`,
-		)
-	}
-
-	source.WriteString("}\n")
-
-	if m.HasFederated() {
-		source.WriteString(
-			`
-// Federation is the federated machine enroller, the composition seam for
-// the key fetching client, the clock and an extra event observer.
-func (r *CandidateRuntime) Federation() *machineauth.FederatedEnroller {
-	return r.candidateRuntimeFederation
-}
-
-`,
-		)
-	}
+	source.WriteString(federationField(m) + "}\n" + federationAccessor(m))
 
 	source.WriteString(
 		`func (r *CandidateRuntime) Handler() http.Handler {

@@ -194,7 +194,7 @@ func TestFederatedKeySetRotation(t *testing.T) {
 	c.refetch = time.Minute
 	ctx := context.Background()
 
-	k, err := c.key(ctx, is.srv.URL, "k1", "EdDSA")
+	k, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1")
 	if err != nil || !k.(ed25519.PublicKey).Equal(p1) {
 		t.Fatal(err)
 	}
@@ -202,13 +202,13 @@ func TestFederatedKeySetRotation(t *testing.T) {
 		t.Fatal(is.hits.Load())
 	}
 	// cached
-	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err != nil || is.hits.Load() != 1 {
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err != nil || is.hits.Load() != 1 {
 		t.Fatal("cache")
 	}
 	// rotation, but too soon: unknown, no fetch
 	is.keys.Store([]any{edjwk("k1", p1), edjwk("k2", p2)})
 	for i := 0; i < 5; i++ {
-		if _, err := c.key(ctx, is.srv.URL, "k2", "EdDSA"); err == nil {
+		if _, err := c.key(ctx, is.srv.URL, "k2", "EdDSA", "t1"); err == nil {
 			t.Fatal("expected rate limit")
 		}
 	}
@@ -216,12 +216,12 @@ func TestFederatedKeySetRotation(t *testing.T) {
 		t.Fatal("amplified", is.hits.Load())
 	}
 	now = now.Add(2 * time.Minute)
-	k, err = c.key(ctx, is.srv.URL, "k2", "EdDSA")
+	k, err = c.key(ctx, is.srv.URL, "k2", "EdDSA", "t1")
 	if err != nil || !k.(ed25519.PublicKey).Equal(p2) || is.hits.Load() != 2 {
 		t.Fatal(err, is.hits.Load())
 	}
 	for i := 0; i < 5; i++ {
-		if _, err := c.key(ctx, is.srv.URL, "zzz", "EdDSA"); err == nil {
+		if _, err := c.key(ctx, is.srv.URL, "zzz", "EdDSA", "t1"); err == nil {
 			t.Fatal("unknown")
 		}
 	}
@@ -229,7 +229,7 @@ func TestFederatedKeySetRotation(t *testing.T) {
 		t.Fatal("amplified2", is.hits.Load())
 	}
 	// alg mismatch
-	if _, err := c.key(ctx, is.srv.URL, "k2", "RS256"); err == nil {
+	if _, err := c.key(ctx, is.srv.URL, "k2", "RS256", "t1"); err == nil {
 		t.Fatal("alg")
 	}
 }
@@ -239,7 +239,7 @@ func TestFederatedKeySetRotation(t *testing.T) {
 func TestFederatedFetchGuard(t *testing.T) {
 	is := newIssuer(t)
 	c := newJWKSCache() // default guarded client refuses loopback
-	_, err := c.key(context.Background(), is.srv.URL, "k", "EdDSA")
+	_, err := c.key(context.Background(), is.srv.URL, "k", "EdDSA", "t1")
 	if err == nil || is.hits.Load() != 0 {
 		t.Fatal("loopback allowed", err, is.hits.Load())
 	}
@@ -313,24 +313,24 @@ func TestFederatedKeySetStalenessAndBudget(t *testing.T) {
 	c.maxStale = 5 * time.Minute
 	ctx := context.Background()
 
-	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err != nil {
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err != nil {
 		t.Fatal(err)
 	}
 
 	// The issuer goes away: the cached key keeps working for a while ...
 	is.srv.Close()
 	now = now.Add(3 * time.Minute)
-	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err != nil {
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err != nil {
 		t.Fatal("a recent key set should survive a failed refresh", err)
 	}
 
 	// ... and not past the hard limit, however many refreshes fail.
 	now = now.Add(4 * time.Minute)
-	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err == nil {
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err == nil {
 		t.Fatal("a withdrawn key was trusted past the maximum staleness")
 	}
 	now = now.Add(time.Hour)
-	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA"); err == nil {
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err == nil {
 		t.Fatal("a withdrawn key was trusted long after the limit")
 	}
 
@@ -339,15 +339,73 @@ func TestFederatedKeySetStalenessAndBudget(t *testing.T) {
 	b.clock = func() time.Time { return now }
 	b.burst = 3
 	for i := 0; i < 3; i++ {
-		if !b.allowFetch(now) {
+		if !b.allowFetch(now, "t1") {
 			t.Fatal("budget exhausted early", i)
 		}
 	}
-	if b.allowFetch(now) {
+	if b.allowFetch(now, "t1") {
 		t.Fatal("the shared fetch budget did not bound fetches")
 	}
-	if !b.allowFetch(now.Add(2 * fetchBudgetWindow)) {
+	if !b.allowFetch(now.Add(2*fetchBudgetWindow), "t1") {
 		t.Fatal("the budget did not recover")
+	}
+}
+
+// The trust methods of a transaction work only inside the declared admin
+// resource of the principal: any other resource, an empty resource, a
+// principal without federation and a principal without an admin resource are
+// all refused, so a trust method called from another operation fails with
+// ErrTrustForbidden in the generated scope.
+func TestFederatedTrustAdminGate(t *testing.T) {
+	federated["p.Fed"] = federatedConfig{adminResource: "p.trust"}
+	federated["p.Bare"] = federatedConfig{}
+
+	defer delete(federated, "p.Fed")
+	defer delete(federated, "p.Bare")
+
+	if !TrustAdminAllowed("p.Fed", "p.trust") {
+		t.Fatal("the admin resource was refused")
+	}
+
+	for _, refused := range [][2]string{
+		{"p.Fed", "p.other"},
+		{"p.Fed", ""},
+		{"p.Fed", "p.trust.extra"},
+		{"p.Bare", ""},
+		{"p.Bare", "p.trust"},
+		{"p.Unknown", "p.trust"},
+		{"", ""},
+	} {
+		if TrustAdminAllowed(refused[0], refused[1]) {
+			t.Fatalf("%v administered trust outside its resource", refused)
+		}
+	}
+}
+
+// One tenant registering many issuers uses only its own share of the fetch
+// budget: another tenant's key sets can still refresh.
+func TestFederatedTenantFetchShare(t *testing.T) {
+	now := time.Now()
+	b := newJWKSCache()
+	b.clock = func() time.Time { return now }
+	b.tenantBurst = 4
+
+	for i := 0; i < 4; i++ {
+		if !b.allowFetch(now, "noisy") {
+			t.Fatal("share exhausted early", i)
+		}
+	}
+
+	if b.allowFetch(now, "noisy") {
+		t.Fatal("a tenant exceeded its share of the fetch budget")
+	}
+
+	if !b.allowFetch(now, "quiet") {
+		t.Fatal("a noisy tenant starved another tenant")
+	}
+
+	if !b.allowFetch(now.Add(2*fetchBudgetWindow), "noisy") {
+		t.Fatal("the tenant share did not recover")
 	}
 }
 

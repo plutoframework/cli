@@ -38,10 +38,17 @@ cases = [
     ),
     (
         "federated trust methods are bound to the admin resource",
-        "internal/project/templates/candidate_scope.go.tmpl",
-        'return ok && want != "" && t.scopeResource == want',
-        "return ok",
-        "./internal/project#TestFederatedManagedRender",
+        "internal/project/templates/candidate_machine_federated.go.tmpl",
+        "resource == config.adminResource",
+        "true",
+        "./internal/project#TestFederatedVerifierRuns",
+    ),
+    (
+        "federated tenant share of the key fetch budget",
+        "internal/project/templates/candidate_machine_jwt.go.tmpl",
+        "len(share) >= c.tenantBurst",
+        "false",
+        "./internal/project#TestFederatedVerifierRuns",
     ),
     (
         "federated token id outlives the configured leeway",

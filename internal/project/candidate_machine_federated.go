@@ -182,3 +182,31 @@ $$;
 
 	return sql.String()
 }
+
+// federationField is the runtime struct field that holds the federated
+// enroller; it is empty without federated enrollment.
+func federationField(m Manifest) string {
+	if !m.HasFederated() {
+		return ""
+	}
+
+	return "\tcandidateRuntimeFederation *machineauth.FederatedEnroller\n"
+}
+
+// federationAccessor is the runtime method that exposes the federated
+// enroller, the composition seam for the key fetching client, the clock and
+// an extra event observer.
+func federationAccessor(m Manifest) string {
+	if !m.HasFederated() {
+		return ""
+	}
+
+	return `
+// Federation is the federated machine enroller, the composition seam for
+// the key fetching client, the clock and an extra event observer.
+func (r *CandidateRuntime) Federation() *machineauth.FederatedEnroller {
+	return r.candidateRuntimeFederation
+}
+
+`
+}

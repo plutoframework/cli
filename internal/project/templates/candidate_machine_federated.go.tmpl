@@ -38,10 +38,8 @@ const (
 	maxTrustText    = 255
 	maxTrustMatches = 200
 
-	// maxTrustAudience bounds a stored audience: the entry's audience plus
-	// the tenant marker.
-	maxTrustAudience = 2 * maxTrustText
-
+	// maxTrustAudience bounds an audience plus the tenant marker.
+	maxTrustAudience   = 2 * maxTrustText
 	maxFederatedIssuer = 512
 )
 
@@ -51,8 +49,7 @@ type federatedConfig struct {
 	roles    []string
 	insert   string
 
-	// adminResource is the gate resource of the principal's trust
-	// administration operations.
+	// adminResource gates the principal's trust administration operations.
 	adminResource string
 }
 
@@ -92,8 +89,7 @@ func TrustAdminAllowed(principal, resource string) bool {
 		resource == config.adminResource
 }
 
-// registeredClaims cannot be used as match rules: the subject has its own
-// rule and the others are checked for every entry.
+// registeredClaims cannot be match rules: they are checked for every entry.
 var registeredClaims = []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti"}
 
 // FederatedEvent is the auth event of one federated enrollment attempt. It
@@ -126,7 +122,6 @@ const (
 // FederatedOptions adjust a FederatedEnroller. Zero fields keep the defaults.
 // It is a composition and test seam, not an authored API.
 type FederatedOptions struct {
-
 	// HTTPClient fetches discovery documents and key sets. The default
 	// refuses redirects and non-public addresses.
 	HTTPClient *http.Client
@@ -141,9 +136,10 @@ type FederatedOptions struct {
 
 	// MaxStale is how long past KeyTTL a key set is still used when it
 	// cannot be refreshed; FetchBurst caps the fetches of all issuers
-	// together per minute.
-	MaxStale   time.Duration
-	FetchBurst int
+	// together per minute and TenantFetchBurst the share of one tenant.
+	MaxStale         time.Duration
+	FetchBurst       int
+	TenantFetchBurst int
 
 	// Leeway is the accepted clock skew of exp, nbf and iat.
 	Leeway time.Duration
@@ -207,6 +203,10 @@ func (e *FederatedEnroller) Configure(options FederatedOptions) {
 
 	if options.FetchBurst > 0 {
 		e.jwks.burst = options.FetchBurst
+	}
+
+	if options.TenantFetchBurst > 0 {
+		e.jwks.tenantBurst = options.TenantFetchBurst
 	}
 
 	if options.Leeway > 0 {
@@ -387,7 +387,7 @@ func (e *FederatedEnroller) exchange(
 		return none, reject(reasonRole)
 	}
 
-	if err := e.verifyToken(ctx, tok); err != nil {
+	if err := e.verifyToken(ctx, tok, matches[0].tenant); err != nil {
 		return none, err
 	}
 
@@ -399,8 +399,12 @@ func (e *FederatedEnroller) exchange(
 
 // verifyToken checks the signature with the issuer's key. Nothing in the
 // token is acted on before this succeeds: the earlier checks only reject.
-func (e *FederatedEnroller) verifyToken(ctx context.Context, tok token) error {
-	public, err := e.jwks.key(ctx, tok.issuer, tok.kid, tok.alg)
+func (e *FederatedEnroller) verifyToken(
+	ctx context.Context,
+	tok token,
+	tenant string,
+) error {
+	public, err := e.jwks.key(ctx, tok.issuer, tok.kid, tok.alg, tenant)
 	if err != nil {
 		return err
 	}
