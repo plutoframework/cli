@@ -12,8 +12,22 @@ import (
 func requireSQLC(t *testing.T) {
 	t.Helper()
 
-	if _, err := exec.LookPath("sqlc"); err != nil {
+	path, err := exec.LookPath("sqlc")
+	if err != nil {
 		t.Skip("sqlc not installed")
+	}
+
+	// Version-manager shims resolve per directory, so probe from a temp
+	// directory outside the repository, as the checks themselves run there.
+	probe := exec.Command(path, "version")
+	probe.Dir = t.TempDir()
+
+	if out, err := probe.CombinedOutput(); err != nil {
+		t.Skipf(
+			"sqlc at %s is not runnable outside the repository "+
+				"(unresolved version-manager shim?): %v: %s",
+			path, err, strings.TrimSpace(string(out)),
+		)
 	}
 }
 
