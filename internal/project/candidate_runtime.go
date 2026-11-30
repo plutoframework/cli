@@ -3,7 +3,6 @@ package project
 import (
 	"bytes"
 	"fmt"
-	"strconv"
 )
 
 // candidateRuntimeFile is the root of the generated runtime factory: the
@@ -311,20 +310,17 @@ func NewCandidateRuntime(
 `,
 	)
 
-	for _, entry := range m.Endpoints {
-		operation, _ := m.Operation(entry.Operation)
+	for _, group := range candidateEndpointGroups(m) {
 		fmt.Fprintf(
 			&source,
 			`
-	%shandlers.Register%s(
+	%s(
 		reg,
-		runtime.Operations.%s,
+		runtime,
 		cfg.Server.BodyLimit,
 	)
 `,
-			entry.Group,
-			entry.Action,
-			symbol(operation.Endpoint()),
+			candidateRoutesName(group),
 		)
 	}
 
@@ -375,36 +371,21 @@ func (r *CandidateRuntime) Worker(
 `,
 	)
 
-	for index, job := range m.Jobs {
-		operation, _ := m.Operation(job.Operation)
+	for _, group := range candidateHandlerGroups(m) {
 		fmt.Fprintf(
 			&source,
 			`
-	handler%d, err := %sjobs.New%sHandler(
-		r.Operations.%s,
-		r.candidateRuntimeManager,
-		credentials.%s,
-	)
-	if err != nil {
+	if err := %s(
+		r,
+		credentials,
+		handlers,
+	); err != nil {
 		return nil, err
 	}
-
-	handlers[%s] = handler%d
 `,
-			index,
-			job.Group,
-			job.Action,
-			symbol(operation.Endpoint()),
-			symbol(Endpoint{Group: job.Group, Action: job.Action}),
-			strconv.Quote(job.Kind),
-			index,
+			candidateHandlersName(group),
 		)
 	}
-
-	source.WriteString(
-		`
-`,
-	)
 
 	writeEachTenantHandlers(&source, m)
 

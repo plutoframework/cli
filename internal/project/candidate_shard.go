@@ -15,6 +15,12 @@ const (
 
 	// candidateShardLimit is the hard line ceiling every generated file keeps.
 	candidateShardLimit = 1000
+
+	// candidateShardBudget is what generation allows a shard. The project
+	// formatter and whitespace linter may add blank lines to generated code,
+	// so a shard keeps headroom below the ceiling instead of passing
+	// generation and then failing vet without naming its group.
+	candidateShardBudget = 950
 )
 
 // CandidateLegacyFactory is the single file earlier CLIs generated for the
@@ -123,6 +129,53 @@ func candidateBuilderName(group string) string {
 	return "buildCandidate" + symbol(Endpoint{Group: group}) + "Operations"
 }
 
+// candidateRoutesName is the generated function registering the routes of one
+// group.
+func candidateRoutesName(group string) string {
+	return "registerCandidate" + symbol(Endpoint{Group: group}) + "Routes"
+}
+
+// candidateHandlersName is the generated function binding the worker handlers
+// of one group.
+func candidateHandlersName(group string) string {
+	return "bindCandidate" + symbol(Endpoint{Group: group}) + "Handlers"
+}
+
+// candidateScheduleName is the generated function starting the scheduler
+// loops of one group.
+func candidateScheduleName(group string) string {
+	return "scheduleCandidate" + symbol(Endpoint{Group: group}) + "Jobs"
+}
+
+// candidateEndpointGroups lists the groups that declare endpoints, sorted.
+func candidateEndpointGroups(m Manifest) []string {
+	operations := []Operation{}
+
+	for _, entry := range m.Endpoints {
+		operations = append(operations, Operation{Group: entry.Group})
+	}
+
+	return candidateOperationGroups(operations)
+}
+
+// candidateHandlerGroups lists the groups that bind worker handlers: those
+// with a job or a tenant job.
+func candidateHandlerGroups(m Manifest) []string {
+	operations := []Operation{}
+
+	for _, job := range m.Jobs {
+		operations = append(operations, Operation{Group: job.Group})
+	}
+
+	for _, operation := range m.Operations {
+		if operation.Scope == ScopeEachTenant {
+			operations = append(operations, operation)
+		}
+	}
+
+	return candidateOperationGroups(operations)
+}
+
 // candidateShards renders one managed file per operation group.
 func candidateShards(m Manifest) (map[string][]byte, error) {
 	files := map[string][]byte{}
@@ -147,7 +200,10 @@ func checkCandidateShard(path string, source []byte) error {
 		return nil
 	}
 
-	if lines := bytes.Count(source, []byte("\n")); lines > candidateShardLimit {
+	if lines := bytes.Count(
+		source,
+		[]byte("\n"),
+	); lines > candidateShardBudget {
 		return fmt.Errorf(
 			"group %q: factory shard %s has %d lines after formatting, over "+
 				"the %d-line limit; move operations of this group into "+
@@ -231,6 +287,9 @@ func candidateShard(m Manifest, group string) ([]byte, error) {
 	source.WriteString(prologue)
 	source.WriteString(body)
 	source.WriteString("\n\treturn nil\n}\n")
+	writeCandidateGroupRoutes(&source, m, group)
+	writeCandidateGroupHandlers(&source, m, group)
+	writeCandidateGroupSchedule(&source, m, group)
 
 	return candidateWithImports(m, source.Bytes())
 }
@@ -464,7 +523,7 @@ func writeAuthoredOperation(
 		if foreignPort(operation.Group, id) {
 			fmt.Fprintf(
 				&ports,
-				"%s: adapters.%sTx, ",
+				"\t\t\t%s: adapters.%sTx,\n",
 				foreignPortField(id),
 				adapterField(Port{ID: id}),
 			)
@@ -474,7 +533,7 @@ func writeAuthoredOperation(
 
 		fmt.Fprintf(
 			&ports,
-			"%s: adapters.%s, ",
+			"\t\t\t%s: adapters.%s,\n",
 			modelName(id),
 			adapterField(Port{ID: id}),
 		)
@@ -482,7 +541,7 @@ func writeAuthoredOperation(
 
 	for _, id := range operation.Ports {
 		if foreignPort(operation.Group, id) {
-			ports.WriteString("TxDB: adapters.DB, ")
+			ports.WriteString("\t\t\tTxDB: adapters.DB,\n")
 
 			break
 		}
@@ -500,7 +559,7 @@ func writeAuthoredOperation(
 		operation.Group,
 		operation.Action,
 		suffix,
-		ports.String(),
+		candidatePortLiteral(ports.String()),
 	)
 }
 
@@ -514,7 +573,7 @@ func writeMachineOperation(source *bytes.Buffer, operation Operation) {
 		if foreignPort(operation.Group, id) {
 			fmt.Fprintf(
 				&ports,
-				"%s: adapters.%sTx, ",
+				"\t\t\t%s: adapters.%sTx,\n",
 				foreignPortField(id),
 				adapterField(Port{ID: id}),
 			)
@@ -524,7 +583,7 @@ func writeMachineOperation(source *bytes.Buffer, operation Operation) {
 
 		fmt.Fprintf(
 			&ports,
-			"%s: adapters.%s, ",
+			"\t\t\t%s: adapters.%s,\n",
 			modelName(id),
 			adapterField(Port{ID: id}),
 		)
@@ -532,7 +591,7 @@ func writeMachineOperation(source *bytes.Buffer, operation Operation) {
 
 	for _, id := range operation.Ports {
 		if foreignPort(operation.Group, id) {
-			ports.WriteString("TxDB: adapters.DB, ")
+			ports.WriteString("\t\t\tTxDB: adapters.DB,\n")
 
 			break
 		}
@@ -549,6 +608,146 @@ func writeMachineOperation(source *bytes.Buffer, operation Operation) {
 		symbol(operation.Endpoint()),
 		operation.Group,
 		operation.Action,
-		ports.String(),
+		candidatePortLiteral(ports.String()),
 	)
+}
+
+// writeCandidateGroupRoutes registers the routes of one group on the shared
+// registrar, over the operations the group builder stored on the runtime.
+func writeCandidateGroupRoutes(
+	source *bytes.Buffer,
+	m Manifest,
+	group string,
+) {
+	var routes bytes.Buffer
+
+	for _, entry := range m.Endpoints {
+		if entry.Group != group {
+			continue
+		}
+
+		operation, _ := m.Operation(entry.Operation)
+		fmt.Fprintf(
+			&routes,
+			`
+	%shandlers.Register%s(
+		reg,
+		runtime.Operations.%s,
+		bodyLimit,
+	)
+`,
+			entry.Group,
+			entry.Action,
+			symbol(operation.Endpoint()),
+		)
+	}
+
+	if routes.Len() == 0 {
+		return
+	}
+
+	fmt.Fprintf(
+		source,
+		"\n// %[1]s registers the routes of group %[2]s.\n"+
+			"func %[1]s(\n\treg transport.Registrar,\n"+
+			"\truntime *CandidateRuntime,\n\tbodyLimit int64,\n) {%[3]s}\n",
+		candidateRoutesName(group),
+		group,
+		routes.String(),
+	)
+}
+
+// writeCandidateGroupHandlers binds the job and tenant job handlers of one
+// group into the worker's handler map.
+func writeCandidateGroupHandlers(
+	source *bytes.Buffer,
+	m Manifest,
+	group string,
+) {
+	var body bytes.Buffer
+
+	for index, job := range m.Jobs {
+		if job.Group != group {
+			continue
+		}
+
+		operation, _ := m.Operation(job.Operation)
+		fmt.Fprintf(
+			&body,
+			`
+	handler%d, err := %sjobs.New%sHandler(
+		r.Operations.%s,
+		r.candidateRuntimeManager,
+		credentials.%s,
+	)
+	if err != nil {
+		return err
+	}
+
+	handlers[%s] = handler%d
+`,
+			index,
+			job.Group,
+			job.Action,
+			symbol(operation.Endpoint()),
+			symbol(Endpoint{Group: job.Group, Action: job.Action}),
+			strconv.Quote(job.Kind),
+			index,
+		)
+	}
+
+	writeEachTenantGroupHandlers(&body, m, group)
+
+	if body.Len() == 0 {
+		return
+	}
+
+	fmt.Fprintf(
+		source,
+		"\n// %[1]s binds the worker handlers of group %[2]s.\n"+
+			"func %[1]s(\n\tr *CandidateRuntime,\n"+
+			"\tcredentials CandidateWorkerCredentials,\n"+
+			"\thandlers map[jobs.Kind]jobs.Handler,\n) error {%[3]s\n"+
+			"\treturn nil\n}\n",
+		candidateHandlersName(group),
+		group,
+		body.String(),
+	)
+}
+
+// writeCandidateGroupSchedule starts the scheduler loops of one group on the
+// runtime's wait group.
+func writeCandidateGroupSchedule(
+	source *bytes.Buffer,
+	m Manifest,
+	group string,
+) {
+	var body bytes.Buffer
+
+	writeEachTenantGroupSchedule(&body, m, group)
+
+	if body.Len() == 0 {
+		return
+	}
+
+	fmt.Fprintf(
+		source,
+		"\n// %[1]s starts the scheduler loops of group %[2]s.\n"+
+			"func %[1]s(\n\tctx context.Context,\n"+
+			"\tr *CandidateRuntime,\n\tloops *sync.WaitGroup,\n) {%[3]s}\n",
+		candidateScheduleName(group),
+		group,
+		body.String(),
+	)
+}
+
+// candidatePortLiteral completes the fields of a ports literal. Each field
+// sits on its own line, so the line count of a shard does not change when
+// the project formatter expands the literal.
+func candidatePortLiteral(fields string) string {
+	if fields == "" {
+		return ""
+	}
+
+	return "\n" + fields + "\t\t"
 }

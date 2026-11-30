@@ -94,8 +94,8 @@ func writeEachTenantOperation(
 	)
 }
 
-// writeEachTenantHandlers registers every tenant job delivery handler and
-// sizes the worker for the slowest declared tenant timeout.
+// writeEachTenantHandlers sizes the worker for the slowest declared tenant
+// timeout. The handlers themselves are bound by the group shards.
 func writeEachTenantHandlers(source *bytes.Buffer, m Manifest) {
 	longest := defaultTenantJobTimeout
 
@@ -107,21 +107,6 @@ func writeEachTenantHandlers(source *bytes.Buffer, m Manifest) {
 		if timeout := operation.TenantTimeout(); timeout > longest {
 			longest = timeout
 		}
-
-		fmt.Fprintf(
-			source,
-			`
-	tenantJob%[1]s, err := r.Operations.%[1]s.Handler(credentials.%[1]s)
-	if err != nil {
-		return nil, err
-	}
-
-	handlers[%[2]soperations.%[3]sKind] = tenantJob%[1]s
-`,
-			symbol(operation.Endpoint()),
-			operation.Group,
-			operation.Action,
-		)
 	}
 
 	if longest > defaultTenantJobTimeout {
@@ -132,6 +117,87 @@ func writeEachTenantHandlers(source *bytes.Buffer, m Manifest) {
 	workerConfig.LeaseDuration = workerConfig.HandlerTimeout + time.Minute
 `,
 			int64(longest),
+		)
+	}
+}
+
+// writeEachTenantGroupHandlers binds the tenant job delivery handlers of one
+// group into the worker's handler map.
+func writeEachTenantGroupHandlers(
+	source *bytes.Buffer,
+	m Manifest,
+	group string,
+) {
+	for _, operation := range m.Operations {
+		if operation.Scope != ScopeEachTenant || operation.Group != group {
+			continue
+		}
+
+		fmt.Fprintf(
+			source,
+			`
+	tenantJob%[1]s, err := r.Operations.%[1]s.Handler(credentials.%[1]s)
+	if err != nil {
+		return err
+	}
+
+	handlers[%[2]soperations.%[3]sKind] = tenantJob%[1]s
+`,
+			symbol(operation.Endpoint()),
+			operation.Group,
+			operation.Action,
+		)
+	}
+}
+
+// candidateScheduledGroups lists the groups with a scheduled tenant job.
+func candidateScheduledGroups(m Manifest) []string {
+	scheduled := []Operation{}
+
+	for _, operation := range m.Operations {
+		if operation.Scope == ScopeEachTenant &&
+			operation.Interval() != time.Duration(0) {
+			scheduled = append(scheduled, operation)
+		}
+	}
+
+	return candidateOperationGroups(scheduled)
+}
+
+// writeEachTenantGroupSchedule renders the scheduler loops of one group: one
+// per scheduled tenant job.
+func writeEachTenantGroupSchedule(
+	source *bytes.Buffer,
+	m Manifest,
+	group string,
+) {
+	for _, operation := range m.Operations {
+		if operation.Scope != ScopeEachTenant ||
+			operation.Group != group ||
+			operation.Interval() == time.Duration(0) {
+			continue
+		}
+
+		fmt.Fprintf(
+			source,
+			`
+	loops.Add(1)
+
+	go func() {
+		defer loops.Done()
+
+		r.scheduleEvery(
+			ctx,
+			%[1]soperations.%[2]sInterval,
+			%[3]s,
+			r.Operations.%[4]s.Enqueue,
+		)
+	}()
+`,
+			operation.Group,
+			operation.Action,
+			strconv.Quote(operation.ID()),
+			symbol(operation.Endpoint()),
 		)
 	}
 }
@@ -152,40 +218,21 @@ func (r *CandidateRuntime) Schedule(ctx context.Context) error {
 		return errors.New("nil runtime")
 	}
 
-	var group sync.WaitGroup
+	var loops sync.WaitGroup
 `)
 
-	for _, operation := range m.Operations {
-		if operation.Scope != ScopeEachTenant ||
-			operation.Interval() == time.Duration(0) {
-			continue
-		}
-
+	for _, group := range candidateScheduledGroups(m) {
 		fmt.Fprintf(
 			source,
 			`
-	group.Add(1)
-
-	go func() {
-		defer group.Done()
-
-		r.scheduleEvery(
-			ctx,
-			%[1]soperations.%[2]sInterval,
-			%[3]s,
-			r.Operations.%[4]s.Enqueue,
-		)
-	}()
+	%s(ctx, r, &loops)
 `,
-			operation.Group,
-			operation.Action,
-			strconv.Quote(operation.ID()),
-			symbol(operation.Endpoint()),
+			candidateScheduleName(group),
 		)
 	}
 
 	source.WriteString(`
-	group.Wait()
+	loops.Wait()
 
 	return ctx.Err()
 }

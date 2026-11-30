@@ -1,6 +1,8 @@
 package project
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -143,5 +145,173 @@ func TestLegacyFactoryIsRetiredOnlyWhenRecognized(t *testing.T) {
 	path, found, err := legacyFactoryPath(root, lock)
 	if err != nil || !found || path != legacy {
 		t.Fatalf("recognized legacy factory: %q %v %v", path, found, err)
+	}
+}
+
+// largeFactoryFixture declares enough authored write endpoints in one group
+// that the single-file factory of earlier versions exceeded the line limit.
+func largeFactoryFixture(t *testing.T, count int) Manifest {
+	t.Helper()
+
+	m := writeEndpointFixture(t, "required")
+	base := m.Operations[len(m.Operations)-1]
+	endpoint := m.Endpoints[len(m.Endpoints)-1]
+
+	for index := 0; index < count; index++ {
+		action := fmt.Sprintf("Note%c%c", 'A'+index/26, 'A'+index%26)
+
+		operation := base
+		operation.Action = action
+		m.Operations = append(m.Operations, operation)
+
+		route := endpoint
+		route.Action = action
+		route.Operation = "audit." + action
+		route.Name = action
+		route.Path = "/api/audit/" + strings.ToLower(action)
+		m.Endpoints = append(m.Endpoints, route)
+	}
+
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	return m
+}
+
+func lineCount(source []byte) int {
+	return bytes.Count(source, []byte("\n"))
+}
+
+func TestLargeCandidatePassesBoundariesAfterSharding(t *testing.T) {
+	m := largeFactoryFixture(t, 22)
+
+	files, err := candidateManaged(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	total := 0
+
+	for _, path := range candidateFactoryPaths(m.Operations) {
+		source, ok := files[path]
+		if !ok {
+			t.Fatalf("factory file %s is not rendered", path)
+		}
+
+		if lines := lineCount(source); lines > candidateShardLimit {
+			t.Errorf("%s has %d lines", path, lines)
+		}
+
+		total += lineCount(source)
+	}
+
+	if total <= candidateShardLimit {
+		t.Fatalf("fixture is too small: %d factory lines", total)
+	}
+
+	for path, source := range files {
+		full := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(full, source, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	metadata, err := Encode(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, diagnostic := range inspectEntryBoundaries(root, metadata) {
+		t.Errorf("entry boundary: %+v", diagnostic)
+	}
+
+	diagnostics, _ := inspectCandidateBoundaries(
+		root,
+		m.Project.Module,
+		metadata,
+	)
+	for _, diagnostic := range diagnostics {
+		if isCandidateFactory(diagnostic.File) {
+			t.Errorf("candidate boundary: %+v", diagnostic)
+		}
+	}
+}
+
+func TestOversizedGroupFailsGenerationNamingShard(t *testing.T) {
+	m := largeFactoryFixture(t, 400)
+
+	_, err := candidateManaged(m)
+	if err == nil {
+		t.Fatal("a group far over the limit generated")
+	}
+
+	for _, want := range []string{`"audit"`, candidateShardPath("audit")} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %s: %v", want, err)
+		}
+	}
+}
+
+func TestApplyDropsLegacyFactoryFromLock(t *testing.T) {
+	root := t.TempDir()
+	legacy := filepath.Join(root, CandidateLegacyFactory)
+	source := []byte("package app\n")
+
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(legacy, source, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	lock := Lock{CandidateLegacyFactory: SourceDigest(
+		CandidateLegacyFactory,
+		source,
+	)}
+
+	lockFile := filepath.Join(root, LockPath)
+	if err := os.MkdirAll(filepath.Dir(lockFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(lockFile, lock.Render(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	metadata, err := Encode(tenantJobFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Apply(
+		root,
+		map[string][]byte{
+			"pluto.toml":         metadata,
+			candidateRuntimeFile: []byte("package app\n"),
+		},
+		nil,
+		false,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("legacy factory remains: %v", err)
+	}
+
+	after, _, err := ReadLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, stale := after[CandidateLegacyFactory]; stale {
+		t.Fatalf("the lock still records the retired factory: %v", after)
 	}
 }

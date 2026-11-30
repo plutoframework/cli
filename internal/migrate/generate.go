@@ -346,15 +346,27 @@ func retireLegacyFactory(w *Workspace) error {
 		return w.Delete(name)
 	}
 
-	w.Manual(Item{
-		Path: name,
-		Line: 1,
-		Reason: "retired single-file runtime factory was edited by hand; " +
-			"the factory is now split into a root file and one shard per " +
-			"group",
-		Action: "move the change into pluto.toml or an authored file, " +
-			"delete this file and rerun pluto generate",
-	})
+	reason := "retired single-file runtime factory was edited by hand; " +
+		"the factory is now split into a root file and one shard per group"
+	action := "move the change into pluto.toml or an authored file, " +
+		"delete this file and rerun pluto generate"
+
+	if _, recorded := w.lock[name]; !recorded {
+		reason = "retired single-file runtime factory is not recorded in " +
+			"the managed lock, so it cannot be told from a hand edit; the " +
+			"factory is now split into a root file and one shard per group"
+		action = "if it was rendered by an older pluto and never edited, " +
+			"delete it and rerun pluto generate"
+
+		if len(w.lock) == 0 {
+			action = "if it was rendered by an older pluto, run " +
+				"pluto generate --adopt --dry-run, review, then --adopt; " +
+				"otherwise move hand edits into pluto.toml or an authored " +
+				"file, delete this file and rerun pluto generate"
+		}
+	}
+
+	w.Manual(Item{Path: name, Line: 1, Reason: reason, Action: action})
 
 	return nil
 }
