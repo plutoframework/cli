@@ -2,7 +2,6 @@ package cli
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,9 +31,7 @@ func deviceApp(t *testing.T) string {
 		)
 	}
 
-	if _, err := exec.LookPath("sqlc"); err != nil {
-		t.Fatal("sqlc is required:", err)
-	}
+	requireSQLC(t)
 
 	root := temporary(t)
 

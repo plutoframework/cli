@@ -2,7 +2,6 @@ package cli
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,9 +64,7 @@ func TestCandidateAuthoredSeamEndToEnd(t *testing.T) {
 	}
 
 	// ARCH612 fails closed without sqlc, and so does this test.
-	if _, err := exec.LookPath("sqlc"); err != nil {
-		t.Fatal("sqlc is required:", err)
-	}
+	requireSQLC(t)
 
 	root := temporary(t)
 

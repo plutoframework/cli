@@ -2,7 +2,6 @@ package cli
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,9 +43,7 @@ func gatewayApp(t *testing.T) string {
 			"PLUTO_CLI_TEST_DATABASE_URL")
 	}
 
-	if _, err := exec.LookPath("sqlc"); err != nil {
-		t.Fatal("sqlc is required:", err)
-	}
+	requireSQLC(t)
 
 	root := temporary(t)
 
