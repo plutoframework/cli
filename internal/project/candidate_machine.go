@@ -19,6 +19,7 @@ const (
 // machineView is the template view of the declared principals.
 type machineView struct {
 	Principals []machinePrincipalView
+	Federated  []federatedPrincipalView
 }
 
 type machinePrincipalView struct {
@@ -120,6 +121,15 @@ func candidateMachineManaged(m Manifest) (map[string][]byte, error) {
 	}
 
 	files[machineMigrationFile] = []byte(machineMigrationSQL(m))
+
+	federated, err := candidateFederatedManaged(m, data)
+	if err != nil {
+		return nil, err
+	}
+
+	for path, source := range federated {
+		files[path] = source
+	}
 
 	for _, operation := range m.Operations {
 		if operation.Scope != ScopeEnroll {

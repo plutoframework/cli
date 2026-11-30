@@ -349,6 +349,67 @@ Credential columns are generated-only:
   gains a generated `ExecuteMachine` entry used only by enrollment; the
   `RecordAuthEvent` body must therefore accept that kind.
 
+### Federated enrollment
+
+A machine principal may also let a workload enroll with an external OIDC token
+instead of a host-issued single-use token. The workload still presents its own
+ed25519 public key and the result is the same key-bound machine enrollment; no
+new credential type exists. Declare it on the principal:
+
+```toml
+[principals.federated]
+audience = "https://gateways.example.com"  # default audience of an entry
+issuers = ["https://token.actions.githubusercontent.com"]  # optional allowlist
+roles = ["viewer"]                         # declared [[roles]] an entry may assign
+role_column = "role"                       # nullable text column of the machine table
+```
+
+- The declaration is validated before anything is generated: the audience is
+  required, every issuer must be an absolute `https` URL without credentials,
+  query or fragment, every role must be a declared `[[roles]]` id, the principal
+  must be tenant scoped, and the principal needs its `scope = "enroll"`
+  operation. Without the declaration the generated output is unchanged.
+- The enroll operation serves both kinds of credential: a `plt_enr_` token is
+  redeemed as before; anything else is treated as an external token, carried in
+  the same `token` field. The shared attempt limiter counts both, so federated
+  attempts spend the same budget.
+- Trust entries live in the generated, forced-RLS `pluto_machine_trust` table
+  (migration `102_machine_federation.sql`). Each holds an issuer, an audience, a
+  subject rule, optional exact claim rules and the role to assign; a rule is an
+  exact match or, with a trailing `*`, a prefix match, and a rule that matches
+  everything is refused. Authored operations manage entries through the
+  generated `tx.CreateTrust(ctx, principal, scope.TrustInput{...})`,
+  `tx.ListTrusts(ctx, principal)` and `tx.DeleteTrust(ctx, principal, id)`;
+  gate them with an admin permission as with any authored write. The tenant is
+  the transaction's, so no tenant lists, creates or deletes another's entries.
+  A machine table row is created by enrollment, so its other columns need
+  defaults, and authored SQL may not name `role_column` (ARCH612).
+- Enrollment reads the entries of the token's issuer through a lookup view and
+  policy keyed to a transaction-local issuer setting, before any tenant is
+  known. A token must be admitted by the entries of exactly one tenant and one
+  role; a token two tenants admit is refused. Then, in one transaction of that
+  tenant, the entry is re-read under a share lock (an entry deleted a moment ago
+  is never honored), the token id (`jti`, required) is consumed so a replay is
+  refused on every replica, and the active machine is inserted with the entry's
+  role. Nothing about an entry is cached.
+- The token is verified with the standard library: the algorithm must be RS256,
+  ES256 or EdDSA (`none` and HMAC are refused), the key must be of that family,
+  `exp` is required and at most 24 hours ahead, `nbf` and `iat` may not be in the
+  future (30 seconds of leeway) and the audience must equal the entry's. Signing
+  keys come from the issuer's `/.well-known/openid-configuration` and its
+  `jwks_uri`, fetched only for issuers a tenant registered, never through a
+  redirect or to a loopback, private or link-local address, and cached. A new
+  `kid` triggers a refetch, at most once per interval for each issuer, so a flood
+  of unknown key ids cannot amplify into fetches.
+- Every attempt emits one `machine_federated_enroll` event with the outcome
+  (`enrolled` or `rejected`), a stable reason, the issuer, subject, key id, trust
+  entry, tenant, machine id and a hash prefix of the token id. The event is
+  logged and, for composition and tests, observable through
+  `runtime.Federation().Configure`. The token, its signature and the public key
+  are never recorded. A successful enrollment is additionally recorded through
+  `[auth.events]` as `machine_enroll`. Every refusal is the same
+  `401 invalid_enrollment`.
+
 Machine operations take three response shapes. `response = "object"` (a read
 with query parameters, or a write with a JSON input) as above. `response =
 "page"` with `collection = true` and an `item` model is a signed paginated read:

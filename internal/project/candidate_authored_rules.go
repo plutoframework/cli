@@ -149,6 +149,11 @@ func addAuthoredRules(
 		rules.managed[machinePortsFile] = true
 		rules.managed[machineStorageFile] = true
 		rules.managed[machineTransportFile] = true
+
+		if m.HasFederated() {
+			rules.managed[machineFederatedFile] = true
+			rules.managed[machineJWTFile] = true
+		}
 		rules.addCapability(
 			module+"/internal/ports/machineauth",
 			"NewVerified",

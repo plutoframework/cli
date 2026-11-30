@@ -1,0 +1,395 @@
+package app_test
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	machinestore "example.test/gwapp/internal/storage/machineauth"
+)
+
+const (
+	fedAudience = "https://gateways.example.test"
+	fedRole     = "viewer"
+)
+
+// fedClock is the enroller's clock, so key set refetch intervals can be
+// crossed without sleeping.
+type fedClock struct {
+	mutex sync.Mutex
+	now   time.Time
+}
+
+func (c *fedClock) Now() time.Time {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	return c.now
+}
+
+func (c *fedClock) Advance(d time.Duration) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	c.now = c.now.Add(d)
+}
+
+// fedLogs is a goroutine safe log sink.
+type fedLogs struct {
+	mutex  sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (l *fedLogs) Write(data []byte) (int, error) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+
+	return l.buffer.Write(data)
+}
+
+func (l *fedLogs) String() string {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+
+	return l.buffer.String()
+}
+
+// fedEvents collects the events the enroller emits.
+type fedEvents struct {
+	mutex sync.Mutex
+	items []machinestore.FederatedEvent
+}
+
+func (e *fedEvents) add(event machinestore.FederatedEvent) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+
+	e.items = append(e.items, event)
+}
+
+func (e *fedEvents) all() []machinestore.FederatedEvent {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+
+	return append([]machinestore.FederatedEvent(nil), e.items...)
+}
+
+// fedKey is one signing key of a fake issuer (ES256).
+type fedKey struct {
+	kid     string
+	private *ecdsa.PrivateKey
+}
+
+// fedIssuer is a fake OIDC issuer: a TLS server with a discovery document and
+// a key set that tests can rotate. fetches counts key set reads.
+type fedIssuer struct {
+	server  *httptest.Server
+	mutex   sync.Mutex
+	keys    []fedKey
+	fetches atomic.Int64
+}
+
+func newFedIssuer(t *testing.T) *fedIssuer {
+	t.Helper()
+
+	issuer := &fedIssuer{}
+	mux := http.NewServeMux()
+
+	mux.HandleFunc(
+		"/.well-known/openid-configuration",
+		func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":   issuer.server.URL,
+				"jwks_uri": issuer.server.URL + "/jwks",
+			})
+		},
+	)
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		issuer.fetches.Add(1)
+		issuer.mutex.Lock()
+		defer issuer.mutex.Unlock()
+
+		keys := []map[string]string{}
+
+		coordinate := func(value *big.Int) string {
+			return base64.RawURLEncoding.EncodeToString(
+				value.FillBytes(make([]byte, 32)),
+			)
+		}
+
+		for _, key := range issuer.keys {
+			public := key.private.PublicKey
+
+			keys = append(keys, map[string]string{
+				"kty": "EC",
+				"crv": "P-256",
+				"use": "sig",
+				"alg": "ES256",
+				"kid": key.kid,
+				"x":   coordinate(public.X),
+				"y":   coordinate(public.Y),
+			})
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	})
+
+	issuer.server = httptest.NewTLSServer(mux)
+	t.Cleanup(issuer.server.Close)
+
+	return issuer
+}
+
+func (i *fedIssuer) url() string {
+	return i.server.URL
+}
+
+// newKey makes a signing key the issuer does not publish.
+func (i *fedIssuer) newKey(t *testing.T, kid string) fedKey {
+	t.Helper()
+
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return fedKey{kid: kid, private: private}
+}
+
+// addKey publishes a new signing key.
+func (i *fedIssuer) addKey(t *testing.T, kid string) fedKey {
+	t.Helper()
+
+	key := i.newKey(t, kid)
+
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+
+	i.keys = append(i.keys, key)
+
+	return key
+}
+
+// sign builds a compact JWS of the claims with the algorithm named in the
+// header, signed by key. Only ES256 signatures verify; other algorithm names
+// exist to prove they are refused.
+func (i *fedIssuer) sign(
+	t *testing.T,
+	key fedKey,
+	alg string,
+	claims map[string]any,
+) string {
+	t.Helper()
+
+	header, _ := json.Marshal(map[string]string{
+		"alg": alg, "kid": key.kid, "typ": "JWT",
+	})
+	payload, _ := json.Marshal(claims)
+
+	encode := base64.RawURLEncoding.EncodeToString
+	signing := encode(header) + "." + encode(payload)
+	sum := sha256.Sum256([]byte(signing))
+
+	r, s, err := ecdsa.Sign(rand.Reader, key.private, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signature := make([]byte, 64)
+	r.FillBytes(signature[:32])
+	s.FillBytes(signature[32:])
+
+	return signing + "." + encode(signature)
+}
+
+type fedFixture struct {
+	*gwFixture
+
+	clock  *fedClock
+	logs   *fedLogs
+	events *fedEvents
+	issuer *fedIssuer
+	key    fedKey
+
+	jti atomic.Int64
+}
+
+// fedSetup applies the migrations, starts a fake issuer with one key and
+// points the enroller at it with a controllable clock, a captured log and an
+// event collector.
+func fedSetup(t *testing.T) *fedFixture {
+	t.Helper()
+
+	f := &fedFixture{
+		gwFixture: gwSetup(t),
+		clock:     &fedClock{now: time.Now()},
+		logs:      &fedLogs{},
+		events:    &fedEvents{},
+		issuer:    newFedIssuer(t),
+	}
+
+	f.key = f.issuer.addKey(t, "k1")
+
+	f.app.Federation().Configure(machinestore.FederatedOptions{
+		HTTPClient: &http.Client{Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		}},
+		Clock:    f.clock.Now,
+		Refetch:  time.Minute,
+		Logger:   slog.New(slog.NewJSONHandler(f.logs, nil)),
+		Observer: f.events.add,
+	})
+
+	return f
+}
+
+// claims returns valid claims for the fake issuer, replaceable per key.
+func (f *fedFixture) claims(subject string) map[string]any {
+	now := f.clock.Now()
+
+	return map[string]any{
+		"iss":         f.issuer.url(),
+		"sub":         subject,
+		"aud":         fedAudience,
+		"jti":         fmt.Sprintf("jti-%d", f.jti.Add(1)),
+		"iat":         now.Unix(),
+		"nbf":         now.Add(-time.Minute).Unix(),
+		"exp":         now.Add(10 * time.Minute).Unix(),
+		"environment": "prod",
+	}
+}
+
+func (f *fedFixture) token(t *testing.T, subject string) string {
+	t.Helper()
+
+	return f.issuer.sign(t, f.key, "ES256", f.claims(subject))
+}
+
+// exchange posts the external token and the public key to the generated
+// enroll endpoint.
+func (f *fedFixture) exchange(
+	external, public string,
+) *httptest.ResponseRecorder {
+	return f.enrollGateway(external, public)
+}
+
+// trust creates a trust entry through the authored admin operation.
+func (f *fedFixture) trust(
+	org gwOrg,
+	cookie string,
+	entry map[string]any,
+) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(entry)
+
+	return f.call("POST", "/api/gateways/trust", string(body), cookie,
+		org.tenant)
+}
+
+type fedAnswer struct {
+	Data struct {
+		ID        string `json:"id"`
+		MachineID string `json:"machine_id"`
+		Entries   json.RawMessage `json:"entries"`
+	} `json:"data"`
+}
+
+func fedDecode(t *testing.T, response *httptest.ResponseRecorder) fedAnswer {
+	t.Helper()
+
+	var answer fedAnswer
+
+	if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("decode %s: %v", response.Body.String(), err)
+	}
+
+	return answer
+}
+
+// mustTrust admits subject (exact or prefix rule) from the fake issuer into
+// the org's tenant and returns the entry id.
+func (f *fedFixture) mustTrust(
+	t *testing.T,
+	org gwOrg,
+	subject string,
+	claims map[string]string,
+) string {
+	t.Helper()
+
+	entry := map[string]any{
+		"issuer":  f.issuer.url(),
+		"subject": subject,
+		"role":    fedRole,
+	}
+
+	if claims != nil {
+		entry["claims"] = claims
+	}
+
+	response := f.trust(org, org.admin.session, entry)
+	f.expect(t, response, 200)
+
+	id := fedDecode(t, response).Data.ID
+	if id == "" {
+		t.Fatalf("trust entry has no id: %s", response.Body.String())
+	}
+
+	return id
+}
+
+// machines counts the gateway rows of a tenant, whatever their state.
+func (f *fedFixture) machines(t *testing.T, tenant string) string {
+	t.Helper()
+
+	return f.scalar(t, "SELECT count(*) FROM gateways WHERE org_id = $1",
+		tenant)
+}
+
+// member adds a verified user to the org with the given role.
+func (f *fedFixture) member(
+	t *testing.T,
+	org gwOrg,
+	email, role string,
+) gwUser {
+	t.Helper()
+
+	user := f.enroll(t, email)
+
+	if _, err := f.admin.Exec(
+		t.Context(),
+		"INSERT INTO users (org_id, id, role) VALUES ($1, $2, $3)",
+		org.tenant, user.id, role,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	return user
+}
+
+// haystack is everything a test may inspect for secrets.
+func (f *fedFixture) haystack() string {
+	var out strings.Builder
+
+	out.WriteString(f.logs.String())
+
+	for _, event := range f.events.all() {
+		encoded, _ := json.Marshal(event)
+		out.Write(encoded)
+	}
+
+	return out.String()
+}

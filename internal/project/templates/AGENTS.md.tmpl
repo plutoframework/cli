@@ -112,6 +112,15 @@ Authored seams (candidate): declare, then write only authored role files.
   `request_limit` (429). A machine operation may also be a signed paginated
   read (`response = "page"`) or a signed stream (`response = "stream"`); with
   `[auth.events]`, enrollment records `event = "machine_enroll"`.
+{{- if .HasFederated}}
+- Federated enrollment: a principal with `[principals.federated]` also lets a
+  workload enroll with an external OIDC token (RS256, ES256 or EdDSA; the
+  token goes in the enroll operation's `token` field) plus its own ed25519
+  key. Tenant and role come from a per-tenant trust entry, never the request.
+  Manage entries in authored operations with `tx.CreateTrust`, `tx.ListTrusts`
+  and `tx.DeleteTrust`; gate them with an admin permission. Authored SQL may
+  not name the principal's `role_column`.
+{{- end}}
 {{- end}}
 - Authored write endpoints: an authored `write = true` operation with an
   `input` model and `response = "object"` may be exposed by a POST, PUT, PATCH

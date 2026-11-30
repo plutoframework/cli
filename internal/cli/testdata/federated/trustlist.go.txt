@@ -1,0 +1,18 @@
+package gateways
+
+import (
+	"context"
+
+	models "example.test/gwapp/internal/models/gateways"
+	"example.test/gwapp/internal/scope"
+)
+
+// TrustList lists the federated trust entries of the verified tenant.
+func TrustList(
+	ctx context.Context,
+	e scope.Execution,
+	ports TrustListPorts,
+	_ models.TrustListRequest,
+) (models.TrustSet, error) {
+	return ports.Registry.TrustList(ctx, e)
+}

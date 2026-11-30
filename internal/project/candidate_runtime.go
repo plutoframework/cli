@@ -259,9 +259,31 @@ type CandidateRuntime struct {
 	candidateRuntimeHandler http.Handler
 	candidateRuntimePool    *pgxpool.Pool
 	candidateRuntimeLogger  *slog.Logger
-}
 `,
 	)
+
+	if m.HasFederated() {
+		source.WriteString(
+			`	candidateRuntimeFederation *machineauth.FederatedEnroller
+`,
+		)
+	}
+
+	source.WriteString("}\n")
+
+	if m.HasFederated() {
+		source.WriteString(
+			`
+// Federation is the federated machine enroller, the composition seam for
+// the key fetching client, the clock and an extra event observer.
+func (r *CandidateRuntime) Federation() *machineauth.FederatedEnroller {
+	return r.candidateRuntimeFederation
+}
+
+`,
+		)
+	}
+
 	source.WriteString(
 		`func (r *CandidateRuntime) Handler() http.Handler {
 	return r.candidateRuntimeHandler
@@ -415,7 +437,17 @@ func NewCandidateRuntime(
 		)
 	}
 
-	if m.HasMachine() {
+	if m.HasMachine() && m.HasFederated() {
+		source.WriteString(
+			`
+	machineVerifier := machineauth.NewVerifier(pool)
+	machineEnroller := machineauth.NewFederatedEnroller(pool, logger)
+	runtime.candidateRuntimeFederation = machineEnroller
+
+	_, _ = machineVerifier, machineEnroller
+`,
+		)
+	} else if m.HasMachine() {
 		source.WriteString(
 			`
 	machineVerifier := machineauth.NewVerifier(pool)

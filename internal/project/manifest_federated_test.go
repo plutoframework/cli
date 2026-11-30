@@ -1,0 +1,337 @@
+package project
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+// federatedFixture is the machine fixture whose principal also accepts
+// federated enrollment.
+func federatedFixture(t *testing.T) Manifest {
+	t.Helper()
+
+	m := machineFixture(t)
+	m.Principals[0].Federated = &Federated{
+		Audience:   "https://gateways.example.test",
+		Issuers:    []string{"https://token.example.test"},
+		Roles:      []string{m.Roles[0].ID},
+		RoleColumn: "role",
+	}
+
+	return m
+}
+
+func TestFederatedManifestValidatesAndRoundTrips(t *testing.T) {
+	m := federatedFixture(t)
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := Encode(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded, err := Decode(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := m.Principals[0].Federated
+	got := decoded.Principals[0].Federated
+
+	if got == nil || got.Audience != want.Audience ||
+		got.RoleColumn != want.RoleColumn ||
+		!slices.Equal(got.Roles, want.Roles) ||
+		!slices.Equal(got.Issuers, want.Issuers) {
+		t.Fatalf("federated declaration was lost: %+v", got)
+	}
+
+	if !decoded.HasFederated() {
+		t.Fatal("decoded manifest lost federated enrollment")
+	}
+}
+
+func TestFederatedManifestRejections(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Manifest)
+		want   string
+	}{
+		{"missing audience", func(m *Manifest) {
+			m.Principals[0].Federated.Audience = ""
+		}, "audience is required"},
+		{"audience with whitespace", func(m *Manifest) {
+			m.Principals[0].Federated.Audience = "two words"
+		}, "audience is required"},
+		{"issuer over http", func(m *Manifest) {
+			m.Principals[0].Federated.Issuers = []string{
+				"http://token.example.test",
+			}
+		}, "must be an absolute https URL"},
+		{"issuer with credentials", func(m *Manifest) {
+			m.Principals[0].Federated.Issuers = []string{
+				"https://user:pass@token.example.test",
+			}
+		}, "must be an absolute https URL"},
+		{"issuer with a query", func(m *Manifest) {
+			m.Principals[0].Federated.Issuers = []string{
+				"https://token.example.test/?a=b",
+			}
+		}, "must be an absolute https URL"},
+		{"issuer repeated", func(m *Manifest) {
+			m.Principals[0].Federated.Issuers = []string{
+				"https://token.example.test", "https://token.example.test",
+			}
+		}, "repeated"},
+		{"unknown role", func(m *Manifest) {
+			m.Principals[0].Federated.Roles = []string{"no-such-role"}
+		}, "unknown"},
+		{"no roles", func(m *Manifest) {
+			m.Principals[0].Federated.Roles = nil
+		}, "roles requires"},
+		{"repeated role", func(m *Manifest) {
+			role := m.Roles[0].ID
+			m.Principals[0].Federated.Roles = []string{role, role}
+		}, "repeated"},
+		{"no enroll operation", func(m *Manifest) {
+			m.Operations = append(
+				m.Operations[:len(m.Operations)-2],
+				m.Operations[len(m.Operations)-1],
+			)
+			m.Endpoints = append(
+				m.Endpoints[:len(m.Endpoints)-2],
+				m.Endpoints[len(m.Endpoints)-1],
+			)
+		}, "federated enrollment but has no scope"},
+		{"role column missing", func(m *Manifest) {
+			m.Principals[0].Federated.RoleColumn = ""
+		}, "role_column"},
+		{"role column is the key column", func(m *Manifest) {
+			m.Principals[0].Federated.RoleColumn = "public_key"
+		}, "role_column must differ"},
+		{"role column is the tenant column", func(m *Manifest) {
+			m.Principals[0].Federated.RoleColumn = "org_id"
+		}, "role_column must differ"},
+	}
+
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			m := federatedFixture(t)
+			if err := m.Validate(); err != nil {
+				t.Fatal(err)
+			}
+
+			test.mutate(&m)
+
+			err := m.Validate()
+			if err == nil {
+				t.Fatal("manifest was accepted")
+			}
+
+			if !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error %q does not mention %q", err, test.want)
+			}
+		})
+	}
+}
+
+// A principal that declares nothing renders no federated surface, and the
+// role column is protected only where federation declares it.
+func TestFederatedSurfaceAbsentWithoutDeclaration(t *testing.T) {
+	m := machineFixture(t)
+
+	files, err := candidateManaged(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for path, source := range files {
+		if strings.Contains(path, "federat") ||
+			strings.Contains(path, "machine_federation") ||
+			strings.Contains(string(source), "Federat") ||
+			strings.Contains(string(source), "pluto_machine_trust") {
+			t.Fatalf("%s carries federated surface", path)
+		}
+	}
+
+	for _, table := range m.Tables {
+		if len(m.federatedColumns(table)) != 0 {
+			t.Fatal("role column protected without federation")
+		}
+	}
+}
+
+func TestFederatedManagedRender(t *testing.T) {
+	m := federatedFixture(t)
+
+	first, err := candidateManaged(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := candidateManaged(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{
+		machineFederatedFile,
+		machineJWTFile,
+		machineFederationMigration,
+	} {
+		if len(first[path]) == 0 {
+			t.Fatalf("missing managed file %s", path)
+		}
+
+		if string(first[path]) != string(second[path]) {
+			t.Fatalf("%s is not deterministic", path)
+		}
+	}
+
+	storage := string(first[machineFederatedFile])
+	for _, want := range []string{
+		`"gateways.Gateway"`,
+		`"https://gateways.example.test"`,
+		`"https://token.example.test"`,
+		`INSERT INTO \"gateways\" (\"org_id\", \"id\", \"public_key\", ` +
+			`\"state\", \"role\")`,
+		"FOR SHARE",
+		"ON CONFLICT DO NOTHING",
+		"func NewFederatedEnroller",
+	} {
+		if !strings.Contains(storage, want) {
+			t.Fatalf("federated storage misses %q", want)
+		}
+	}
+
+	verifier := string(first[machineJWTFile])
+	if !strings.Contains(
+		verifier,
+		`var allowedAlgs = map[string]bool{"RS256": true, "ES256": true, `+
+			`"EdDSA": true}`,
+	) || strings.Contains(verifier, `"none": true`) {
+		t.Fatal("the verifier algorithm allowlist changed")
+	}
+
+	migration := string(first[machineFederationMigration])
+	for _, want := range []string{
+		"FORCE ROW LEVEL SECURITY",
+		"pluto_machine_trust_lookup",
+		"pluto_machine_federated_jtis",
+		"app.machine_trust_issuer",
+	} {
+		if !strings.Contains(migration, want) {
+			t.Fatalf("federation migration misses %q", want)
+		}
+	}
+
+	scope := string(first[scopeFile])
+	for _, want := range []string{
+		"func (t Tx) CreateTrust(",
+		"func (t Tx) ListTrusts(",
+		"func (t Tx) DeleteTrust(",
+	} {
+		if !strings.Contains(scope, want) {
+			t.Fatalf("scope misses %q", want)
+		}
+	}
+
+	runtime := string(first["internal/app/candidate_operations_gen.go"])
+	if !strings.Contains(runtime, "machineauth.NewFederatedEnroller(") ||
+		!strings.Contains(runtime, "Federation()") {
+		t.Fatal("runtime does not compose the federated enroller")
+	}
+
+	for _, table := range m.Tables {
+		if table.Name != "gateways" {
+			continue
+		}
+
+		if !slices.Contains(m.protectedColumns(table), "role") {
+			t.Fatal("the role column is not protected from authored SQL")
+		}
+	}
+}
+
+// The candidate profile already requires multi tenancy, so the federated
+// check is a second line of defense and is exercised directly.
+func TestFederatedRequiresTenantScopedPrincipal(t *testing.T) {
+	m := federatedFixture(t)
+	principal := m.Principals[0]
+
+	var table Table
+
+	for _, candidate := range m.Tables {
+		if candidate.Name == principal.Table {
+			table = candidate
+		}
+	}
+
+	if err := principal.validateFederated(m, table); err != nil {
+		t.Fatal(err)
+	}
+
+	single := m
+	single.Capabilities.Tenancy = "single"
+
+	if err := principal.validateFederated(single, table); err == nil ||
+		!strings.Contains(err.Error(), "tenant-scoped principal") {
+		t.Fatalf("single tenancy: %v", err)
+	}
+
+	table.TenantColumn = ""
+
+	if err := principal.validateFederated(m, table); err == nil ||
+		!strings.Contains(err.Error(), "tenant-scoped principal") {
+		t.Fatalf("table without a tenant column: %v", err)
+	}
+
+	if err := validateMachineSystem(single); err == nil ||
+		!strings.Contains(err.Error(), "federated enrollment requires") {
+		t.Fatalf("machine system validation: %v", err)
+	}
+}
+
+// Federated enrollment shows up in the agent documents and in the authored
+// SQL checks only where it is declared.
+func TestFederatedDocumentsAndSQLChecks(t *testing.T) {
+	plain, err := Documents(machineFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(plain["AGENTS.md"]), "Federated enrollment") {
+		t.Fatal("documents describe federation that is not declared")
+	}
+
+	federated, err := Documents(federatedFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	agents := string(federated["AGENTS.md"])
+	if !strings.Contains(agents, "Federated enrollment") {
+		t.Fatal("documents omit the declared federation")
+	}
+
+	protected := func(m Manifest) []string {
+		for _, table := range sqlcheckConfig(t.TempDir(), m).Tables {
+			if table.Name == "gateways" {
+				return table.Protected
+			}
+		}
+
+		return nil
+	}
+
+	if slices.Contains(protected(machineFixture(t)), "role") {
+		t.Fatal("role column protected without federation")
+	}
+
+	if got := protected(federatedFixture(t)); !slices.Contains(got, "role") ||
+		!slices.Contains(got, "public_key") || !slices.Contains(got, "state") {
+		t.Fatalf("protected columns of a federated table: %v", got)
+	}
+}

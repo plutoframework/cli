@@ -1,0 +1,890 @@
+package machineauth
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	machineports "{{.Module}}/internal/ports/machineauth"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Federated enrollment lets a workload present an external OIDC token plus
+// its own ed25519 public key instead of a host-issued single-use token. The
+// outcome is the same ed25519-bound machine enrollment; the token is only
+// evidence that a tenant's trust entry admits this workload. The tenant and
+// role come from the matching trust entry, never from the request.
+
+const (
+	trustSetting   = "SELECT set_config('app.machine_trust_issuer', $1, true)"
+	maxTrustEntries = 64
+	maxTrustClaims  = 16
+	maxTrustText    = 255
+	maxTrustMatches = 200
+
+	maxFederatedIssuer = 512
+)
+
+type federatedConfig struct {
+	audience string
+	issuers  []string
+	roles    []string
+	insert   string
+}
+
+var federated = map[string]federatedConfig{
+{{- range .Machine.Federated}}
+	{{q .ID}}: {
+		audience: {{q .Audience}},
+		issuers:  []string{ {{- range $index, $issuer := .Issuers}}{{if $index}}, {{end}}{{q $issuer}}{{end -}} },
+		roles:    []string{ {{- range $index, $role := .Roles}}{{if $index}}, {{end}}{{q $role}}{{end -}} },
+		insert:   {{q .Insert}},
+	},
+{{- end}}
+}
+
+var (
+	// ErrInvalidTrust reports a trust entry the declaration does not allow.
+	ErrInvalidTrust = errors.New("machine: invalid trust entry")
+
+	// ErrTrustNotFound reports a trust entry that does not exist in the
+	// tenant, whether it never existed or belongs to another tenant.
+	ErrTrustNotFound = errors.New("machine: trust entry not found")
+
+	claimName = regexp.MustCompile(`^[A-Za-z0-9_:.-]{1,64}$`)
+)
+
+// registeredClaims cannot be used as match rules: the subject has its own
+// rule and the others are checked for every entry.
+var registeredClaims = []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti"}
+
+// FederatedEvent is the auth event of one federated enrollment attempt. It
+// names the outcome and the identifiers that explain it; it never carries
+// the token, the public key or any claim value other than the issuer and
+// subject.
+type FederatedEvent struct {
+	Outcome   string
+	Reason    string
+	Principal string
+	Issuer    string
+	Subject   string
+	KeyID     string
+	TrustID   string
+	Tenant    string
+	MachineID string
+
+	// JTIHash is a prefix of the SHA-256 of the token id, enough to correlate
+	// a replay without recording the id.
+	JTIHash string
+}
+
+// Federated event outcomes.
+const (
+	OutcomeEnrolled = "enrolled"
+	OutcomeRejected = "rejected"
+	reasonError     = "error"
+)
+
+// FederatedOptions adjust a FederatedEnroller. Zero fields keep the defaults.
+// It is a composition and test seam, not an authored API.
+type FederatedOptions struct {
+
+	// HTTPClient fetches discovery documents and key sets. The default
+	// refuses redirects and non-public addresses.
+	HTTPClient *http.Client
+
+	// Clock reads the current time.
+	Clock func() time.Time
+
+	// KeyTTL is how long a fetched key set is used; Refetch is the least time
+	// between fetches of one issuer, whatever triggers them.
+	KeyTTL  time.Duration
+	Refetch time.Duration
+
+	// Leeway is the accepted clock skew of exp, nbf and iat.
+	Leeway time.Duration
+
+	// Logger replaces the composition's logger for events.
+	Logger *slog.Logger
+
+	// Observer additionally receives every event.
+	Observer func(FederatedEvent)
+}
+
+// FederatedEnroller redeems host-issued enrollment tokens like Enroller and
+// additionally exchanges external OIDC tokens for principals that declare
+// federated enrollment. It implements machineports.Enroller.
+type FederatedEnroller struct {
+	*Enroller
+
+	logger   *slog.Logger
+	jwks     *jwksCache
+	clock    func() time.Time
+	leeway   time.Duration
+	observer func(FederatedEvent)
+}
+
+// NewFederatedEnroller is a capability: only generated composition calls it.
+func NewFederatedEnroller(
+	pool *pgxpool.Pool,
+	logger *slog.Logger,
+) *FederatedEnroller {
+	return &FederatedEnroller{
+		Enroller: NewEnroller(pool),
+		logger:   logger,
+		jwks:     newJWKSCache(),
+		clock:    time.Now,
+		leeway:   defaultLeeway,
+	}
+}
+
+// Configure applies options; call it before serving requests.
+func (e *FederatedEnroller) Configure(options FederatedOptions) {
+	if options.HTTPClient != nil {
+		e.jwks.client = options.HTTPClient
+	}
+
+	if options.Clock != nil {
+		e.clock = options.Clock
+		e.jwks.clock = options.Clock
+	}
+
+	if options.KeyTTL > 0 {
+		e.jwks.ttl = options.KeyTTL
+	}
+
+	if options.Refetch > 0 {
+		e.jwks.refetch = options.Refetch
+	}
+
+	if options.Leeway > 0 {
+		e.leeway = options.Leeway
+	}
+
+	if options.Logger != nil {
+		e.logger = options.Logger
+	}
+
+	e.observer = options.Observer
+}
+
+// Enroll redeems a host-issued token, or exchanges an external token when
+// the principal declares federated enrollment and the credential is not a
+// host-issued token.
+func (e *FederatedEnroller) Enroll(
+	ctx context.Context,
+	principal, credential, publicKey string,
+) (machineports.Verified, error) {
+	config, ok := federated[principal]
+	if !ok || strings.HasPrefix(credential, machineports.TokenPrefix) {
+		return e.Enroller.Enroll(ctx, principal, credential, publicKey)
+	}
+
+	event := FederatedEvent{Principal: principal}
+
+	verified, err := e.exchange(ctx, config, credential, publicKey, &event)
+	if err != nil {
+		var rejected rejection
+
+		if errors.As(err, &rejected) {
+			event.Reason = rejected.reason
+			err = machineports.ErrInvalidEnrollment
+		} else {
+			event.Reason = reasonError
+		}
+
+		event.Outcome = OutcomeRejected
+		e.emit(ctx, event)
+
+		return machineports.Verified{}, err
+	}
+
+	event.Outcome = OutcomeEnrolled
+	event.Tenant = verified.TenantID()
+	event.MachineID = verified.MachineID()
+	e.emit(ctx, event)
+
+	return verified, nil
+}
+
+// emit records the event in the structured log and the optional observer.
+func (e *FederatedEnroller) emit(ctx context.Context, event FederatedEvent) {
+	if e.observer != nil {
+		e.observer(event)
+	}
+
+	if e.logger == nil {
+		return
+	}
+
+	level := slog.LevelInfo
+	if event.Outcome != OutcomeEnrolled {
+		level = slog.LevelWarn
+	}
+
+	e.logger.LogAttrs(
+		context.WithoutCancel(ctx),
+		level,
+		"machine federated enrollment",
+		slog.String("event", "machine_federated_enroll"),
+		slog.String("outcome", event.Outcome),
+		slog.String("reason", event.Reason),
+		slog.String("principal", event.Principal),
+		slog.String("issuer", event.Issuer),
+		slog.String("subject", event.Subject),
+		slog.String("key_id", event.KeyID),
+		slog.String("trust_id", event.TrustID),
+		slog.String("tenant", event.Tenant),
+		slog.String("machine_id", event.MachineID),
+		slog.String("jti_hash", event.JTIHash),
+	)
+}
+
+// trustRow is one trust entry read before its tenant is known.
+type trustRow struct {
+	id, tenant, issuer, audience, subject, role string
+	claims                                      map[string]string
+}
+
+// admits reports whether the verified token satisfies the entry's rules.
+func (r trustRow) admits(tok token) bool {
+	if !matchPattern(r.subject, tok.subject) {
+		return false
+	}
+
+	for name, want := range r.claims {
+		value, ok := tok.claims[name].(string)
+		if !ok || !matchPattern(want, value) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (r trustRow) hasAudience(tok token) bool {
+	return slices.Contains(tok.audiences, r.audience)
+}
+
+// exchange verifies the external token against the tenants' trust entries and
+// enrolls the machine in the tenant of the one entry that admits it.
+func (e *FederatedEnroller) exchange(
+	ctx context.Context,
+	config federatedConfig,
+	raw, publicKey string,
+	event *FederatedEvent,
+) (machineports.Verified, error) {
+	var none machineports.Verified
+
+	if ctx == nil || e == nil || e.pool == nil {
+		return none, machineports.ErrInvalidEnrollment
+	}
+
+	key, err := base64.RawURLEncoding.Strict().DecodeString(publicKey)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return none, reject(reasonInvalidKey)
+	}
+
+	tok, err := parseToken(raw)
+	if err != nil {
+		return none, err
+	}
+
+	event.Issuer = clip(tok.issuer)
+	event.Subject = clip(tok.subject)
+	event.KeyID = clip(tok.kid)
+	event.JTIHash = digest(tok.jti)[:16]
+
+	if len(config.issuers) != 0 && !slices.Contains(config.issuers, tok.issuer) {
+		return none, reject(reasonIssuer)
+	}
+
+	rows, err := e.trustRows(ctx, event.Principal, tok.issuer)
+	if err != nil {
+		return none, err
+	}
+
+	if len(rows) == 0 {
+		return none, reject(reasonIssuer)
+	}
+
+	// Every check that can only reject runs before the key set is fetched,
+	// so a token that cannot be admitted costs no outbound request.
+	if err := tok.checkTime(e.clock(), e.leeway); err != nil {
+		return none, err
+	}
+
+	matches, err := admitting(rows, tok)
+	if err != nil {
+		return none, err
+	}
+
+	if !slices.Contains(config.roles, matches[0].role) {
+		return none, reject(reasonRole)
+	}
+
+	if err := e.verifyToken(ctx, tok); err != nil {
+		return none, err
+	}
+
+	event.TrustID = matches[0].id
+	event.Tenant = matches[0].tenant
+
+	return e.redeem(ctx, config, tok, matches, publicKey, event)
+}
+
+// verifyToken checks the signature with the issuer's key. Nothing in the
+// token is acted on before this succeeds: the earlier checks only reject.
+func (e *FederatedEnroller) verifyToken(ctx context.Context, tok token) error {
+	public, err := e.jwks.key(ctx, tok.issuer, tok.kid, tok.alg)
+	if err != nil {
+		return err
+	}
+
+	if !tok.verify(public) {
+		return reject(reasonSignature)
+	}
+
+	return nil
+}
+
+// admitting returns the entries of one tenant and role that admit the token.
+// A token that two tenants (or two roles) admit is ambiguous and rejected:
+// the exchange never chooses between tenants.
+func admitting(rows []trustRow, tok token) ([]trustRow, error) {
+	var audience, matches []trustRow
+
+	for _, row := range rows {
+		if row.hasAudience(tok) {
+			audience = append(audience, row)
+		}
+	}
+
+	if len(audience) == 0 {
+		return nil, reject(reasonAudience)
+	}
+
+	for _, row := range audience {
+		if row.admits(tok) {
+			matches = append(matches, row)
+		}
+	}
+
+	if len(matches) == 0 {
+		return nil, reject(reasonClaims)
+	}
+
+	for _, row := range matches {
+		if row.tenant != matches[0].tenant || row.role != matches[0].role {
+			return nil, reject(reasonAmbiguous)
+		}
+	}
+
+	return matches, nil
+}
+
+// trustRows reads the entries of an issuer through the security-invoker view
+// admitted by the transaction-local issuer setting, before any tenant is
+// known. It returns only the columns the exchange needs.
+func (e *FederatedEnroller) trustRows(
+	ctx context.Context,
+	principal, issuer string,
+) ([]trustRow, error) {
+	tx, err := e.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+
+	if _, err := tx.Exec(ctx, trustSetting, issuer); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.Query(
+		ctx,
+		`SELECT id, tenant_id, issuer, audience, subject_match, claims, role `+
+			`FROM pluto_machine_trust_lookup `+
+			`WHERE principal = $1 AND issuer = $2 `+
+			`ORDER BY tenant_id, id LIMIT $3`,
+		principal,
+		issuer,
+		maxTrustMatches,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	defer rows.Close()
+
+	var found []trustRow
+
+	for rows.Next() {
+		var row trustRow
+
+		var claims string
+
+		if err := rows.Scan(
+			&row.id, &row.tenant, &row.issuer, &row.audience, &row.subject,
+			&claims, &row.role,
+		); err != nil {
+			return nil, err
+		}
+
+		if err := json.Unmarshal([]byte(claims), &row.claims); err != nil {
+			continue
+		}
+
+		found = append(found, row)
+	}
+
+	return found, rows.Err()
+}
+
+// redeem binds the key in one transaction of the entry's tenant: it re-reads
+// the entry under a share lock, so an entry deleted a moment ago is never
+// honored; consumes the token id, so a replay is rejected; and creates the
+// active machine with the entry's role.
+func (e *FederatedEnroller) redeem(
+	ctx context.Context,
+	config federatedConfig,
+	tok token,
+	matches []trustRow,
+	publicKey string,
+	event *FederatedEvent,
+) (machineports.Verified, error) {
+	var none machineports.Verified
+
+	cfg := principals[event.Principal]
+	tenant := matches[0].tenant
+
+	tx, err := e.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return none, err
+	}
+
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+
+	if _, err := tx.Exec(ctx, tenantSetting, tenant); err != nil {
+		return none, err
+	}
+
+	trustID, err := liveTrust(ctx, tx, event.Principal, tok.issuer, matches)
+	if err != nil {
+		return none, err
+	}
+
+	event.TrustID = trustID
+
+	if err := consumeTokenID(ctx, tx, event.Principal, tenant, tok); err != nil {
+		return none, err
+	}
+
+	machineID, err := newMachineID()
+	if err != nil {
+		return none, err
+	}
+
+	if _, err := tx.Exec(
+		ctx,
+		config.insert,
+		tenant,
+		machineID,
+		publicKey,
+		cfg.active,
+		matches[0].role,
+	); err != nil {
+		var failure *pgconn.PgError
+
+		if errors.As(err, &failure) && failure.Code == "23505" {
+			return none, reject(reasonKeyInUse)
+		}
+
+		return none, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return none, err
+	}
+
+	return machineports.NewVerified(
+		event.Principal, machineID, tenant, publicKey,
+	), nil
+}
+
+// liveTrust returns the first matched entry that still exists, locking it
+// against a concurrent delete until the enrollment commits.
+func liveTrust(
+	ctx context.Context,
+	tx pgx.Tx,
+	principal, issuer string,
+	matches []trustRow,
+) (string, error) {
+	for _, row := range matches {
+		var present int
+
+		err := tx.QueryRow(
+			ctx,
+			`SELECT 1 FROM pluto_machine_trust `+
+				`WHERE id = $1 AND principal = $2 AND issuer = $3 `+
+				`FOR SHARE`,
+			row.id,
+			principal,
+			issuer,
+		).Scan(&present)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+
+		if err != nil {
+			return "", err
+		}
+
+		return row.id, nil
+	}
+
+	return "", reject(reasonRevoked)
+}
+
+// consumeTokenID records the token id for the life of the token, so a
+// replayed token is rejected on every replica.
+func consumeTokenID(
+	ctx context.Context,
+	tx pgx.Tx,
+	principal, tenant string,
+	tok token,
+) error {
+	if _, err := tx.Exec(
+		ctx,
+		`DELETE FROM pluto_machine_federated_jtis WHERE expires_at < now()`,
+	); err != nil {
+		return err
+	}
+
+	tag, err := tx.Exec(
+		ctx,
+		`INSERT INTO pluto_machine_federated_jtis `+
+			`(tenant_id, principal, issuer, jti, expires_at) `+
+			`VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+		tenant,
+		principal,
+		tok.issuer,
+		tok.jti,
+		tok.expires.Add(2*defaultLeeway).UTC(),
+	)
+	if err != nil {
+		return err
+	}
+
+	if tag.RowsAffected() != 1 {
+		return reject(reasonReplay)
+	}
+
+	return nil
+}
+
+// newMachineID returns a random version 4 UUID, valid for text and uuid id
+// columns alike.
+func newMachineID() (string, error) {
+	var raw [16]byte
+
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+
+	raw[6] = raw[6]&0x0f | 0x40
+	raw[8] = raw[8]&0x3f | 0x80
+
+	text := hex.EncodeToString(raw[:])
+
+	return text[0:8] + "-" + text[8:12] + "-" + text[12:16] + "-" +
+		text[16:20] + "-" + text[20:], nil
+}
+
+func digest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+
+	return hex.EncodeToString(sum[:])
+}
+
+// clip bounds an attacker-supplied identifier before it is logged.
+func clip(value string) string {
+	value = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+
+		return r
+	}, value)
+
+	if len(value) > 128 {
+		return value[:128]
+	}
+
+	return value
+}
+
+// TrustInput is a trust entry to create.
+type TrustInput struct {
+	Issuer   string
+	Audience string
+	Subject  string
+	Claims   map[string]string
+	Role     string
+}
+
+// TrustEntry is a stored trust entry of one tenant.
+type TrustEntry struct {
+	ID        string
+	Issuer    string
+	Audience  string
+	Subject   string
+	Claims    map[string]string
+	Role      string
+	CreatedAt time.Time
+}
+
+func trustError(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalidTrust, fmt.Sprintf(format, args...))
+}
+
+// validate normalizes and checks a trust entry against the declaration. An
+// issuer must be https, an audience must be non-empty (the declared default
+// applies when none is given), the role must be declared and the match rules
+// must be specific enough not to admit every workload of the issuer.
+func (in TrustInput) validate(config federatedConfig) (TrustInput, error) {
+	parsed, err := url.Parse(in.Issuer)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		len(in.Issuer) > maxFederatedIssuer ||
+		strings.ContainsAny(in.Issuer, " \t\r\n") {
+		return in, trustError("issuer must be an https URL")
+	}
+
+	if len(config.issuers) != 0 && !slices.Contains(config.issuers, in.Issuer) {
+		return in, trustError("issuer is not allowed")
+	}
+
+	if in.Audience == "" {
+		in.Audience = config.audience
+	}
+
+	if len(in.Audience) > maxTrustText ||
+		strings.ContainsAny(in.Audience, " \t\r\n") {
+		return in, trustError("audience must be 1 to %d characters", maxTrustText)
+	}
+
+	if !slices.Contains(config.roles, in.Role) {
+		return in, trustError("role is not declared for this principal")
+	}
+
+	if err := validateRule("subject", in.Subject); err != nil {
+		return in, err
+	}
+
+	if len(in.Claims) > maxTrustClaims {
+		return in, trustError("at most %d claim rules", maxTrustClaims)
+	}
+
+	for name, value := range in.Claims {
+		if !claimName.MatchString(name) ||
+			slices.Contains(registeredClaims, name) {
+			return in, trustError("claim rule %q is not allowed", name)
+		}
+
+		if err := validateRule("claim "+name, value); err != nil {
+			return in, err
+		}
+	}
+
+	return in, nil
+}
+
+func validateRule(name, value string) error {
+	if value == "" || value == "*" || len(value) > maxTrustText ||
+		strings.ContainsFunc(value, func(r rune) bool { return r < 0x20 }) {
+		return trustError(
+			"%s rule must be 1 to %d characters and not match everything",
+			name,
+			maxTrustText,
+		)
+	}
+
+	return nil
+}
+
+// CreateTrust stores a trust entry for the open transaction's tenant.
+func CreateTrust(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenant, principal string,
+	input TrustInput,
+) (TrustEntry, error) {
+	config, ok := federated[principal]
+	if !ok || tx == nil || tenant == "" {
+		return TrustEntry{}, ErrInvalidTrust
+	}
+
+	input, err := input.validate(config)
+	if err != nil {
+		return TrustEntry{}, err
+	}
+
+	var count int
+
+	if err := tx.QueryRow(
+		ctx,
+		`SELECT count(*) FROM pluto_machine_trust `+
+			`WHERE tenant_id = $1 AND principal = $2`,
+		tenant,
+		principal,
+	).Scan(&count); err != nil {
+		return TrustEntry{}, err
+	}
+
+	if count >= maxTrustEntries {
+		return TrustEntry{}, trustError("at most %d trust entries", maxTrustEntries)
+	}
+
+	claims, err := json.Marshal(nonNil(input.Claims))
+	if err != nil {
+		return TrustEntry{}, err
+	}
+
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return TrustEntry{}, err
+	}
+
+	entry := TrustEntry{
+		ID:       "trust_" + hex.EncodeToString(raw[:]),
+		Issuer:   input.Issuer,
+		Audience: input.Audience,
+		Subject:  input.Subject,
+		Claims:   nonNil(input.Claims),
+		Role:     input.Role,
+	}
+
+	if err := tx.QueryRow(
+		ctx,
+		`INSERT INTO pluto_machine_trust (tenant_id, id, principal, issuer, `+
+			`audience, subject_match, claims, role) `+
+			`VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at`,
+		tenant,
+		entry.ID,
+		principal,
+		entry.Issuer,
+		entry.Audience,
+		entry.Subject,
+		string(claims),
+		entry.Role,
+	).Scan(&entry.CreatedAt); err != nil {
+		return TrustEntry{}, err
+	}
+
+	return entry, nil
+}
+
+func nonNil(claims map[string]string) map[string]string {
+	if claims == nil {
+		return map[string]string{}
+	}
+
+	return claims
+}
+
+// ListTrusts lists the trust entries of the open transaction's tenant.
+func ListTrusts(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenant, principal string,
+) ([]TrustEntry, error) {
+	if _, ok := federated[principal]; !ok || tx == nil || tenant == "" {
+		return nil, ErrInvalidTrust
+	}
+
+	rows, err := tx.Query(
+		ctx,
+		`SELECT id, issuer, audience, subject_match, claims, role, created_at `+
+			`FROM pluto_machine_trust WHERE tenant_id = $1 AND principal = $2 `+
+			`ORDER BY created_at, id LIMIT $3`,
+		tenant,
+		principal,
+		maxTrustEntries,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	defer rows.Close()
+
+	entries := []TrustEntry{}
+
+	for rows.Next() {
+		var entry TrustEntry
+
+		var claims string
+
+		if err := rows.Scan(
+			&entry.ID, &entry.Issuer, &entry.Audience, &entry.Subject,
+			&claims, &entry.Role, &entry.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+
+		if err := json.Unmarshal([]byte(claims), &entry.Claims); err != nil {
+			return nil, err
+		}
+
+		entries = append(entries, entry)
+	}
+
+	return entries, rows.Err()
+}
+
+// DeleteTrust removes a trust entry of the open transaction's tenant. The
+// next exchange that relied on it is rejected: nothing about an entry is
+// cached.
+func DeleteTrust(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenant, principal, id string,
+) error {
+	if _, ok := federated[principal]; !ok || tx == nil || tenant == "" {
+		return ErrInvalidTrust
+	}
+
+	tag, err := tx.Exec(
+		ctx,
+		`DELETE FROM pluto_machine_trust `+
+			`WHERE tenant_id = $1 AND principal = $2 AND id = $3`,
+		tenant,
+		principal,
+		id,
+	)
+	if err != nil {
+		return err
+	}
+
+	if tag.RowsAffected() != 1 {
+		return ErrTrustNotFound
+	}
+
+	return nil
+}
