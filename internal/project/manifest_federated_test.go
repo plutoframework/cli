@@ -16,9 +16,13 @@ func federatedFixture(t *testing.T) Manifest {
 		m.Roles[0].Permissions,
 		"gateways.manage",
 	)
-	m.Ports[len(m.Ports)-1].Methods = append(
-		m.Ports[len(m.Ports)-1].Methods,
-		"TrustList(scope.Execution) (models.Ack, error)",
+	m.Models = append(
+		m.Models,
+		Model{ID: "gateways.NewTrust", Fields: trustShapes[TrustCreate].input},
+		Model{ID: "gateways.Trust", Fields: trustShapes[TrustCreate].output},
+		Model{ID: "gateways.TrustSet", Fields: trustShapes[TrustList].output},
+		Model{ID: "gateways.TrustRef", Fields: trustShapes[TrustDelete].input},
+		Model{ID: "gateways.Deleted", Fields: trustShapes[TrustDelete].output},
 	)
 	m.Principals[0].Federated = &Federated{
 		Audience:        "https://gateways.example.test",
@@ -29,28 +33,42 @@ func federatedFixture(t *testing.T) Manifest {
 		AdminResource:   "gateways.trust",
 	}
 
-	// The admin operation goes first so the tail of the operation list stays
+	// The trust operations go first so the tail of the operation list stays
 	// the enroll and heartbeat operations other tests index from the end.
-	m.Operations = append([]Operation{trustOperation(&m)}, m.Operations...)
+	m.Operations = append(trustOperations(&m), m.Operations...)
 
 	return m
 }
 
-// trustOperation is a protected operation on the federated principal's trust
-// admin resource; a caller mutates it to break one rule at a time.
-func trustOperation(m *Manifest) Operation {
-	return Operation{
+// trustOperations are the three generated trust administration operations of
+// the federated principal; a caller mutates one to break a rule at a time.
+func trustOperations(m *Manifest) []Operation {
+	base := Operation{
+		Principal:      m.Principals[0].ID,
 		Group:          "gateways",
-		Action:         "TrustList",
 		Permission:     m.Principals[0].Federated.AdminPermission,
-		Idempotency:    "none",
 		Body:           BodyAuthored,
 		Resource:       m.Principals[0].Federated.AdminResource,
 		ResourcePolicy: "tenant",
-		Ports:          []string{"gateways.Registry"},
 		Response:       ResponseObject,
-		Output:         "gateways.Ack",
 	}
+
+	create, list, remove := base, base, base
+
+	create.Action, create.Trust = "TrustCreate", TrustCreate
+	create.Write, create.Idempotency = true, "exempt"
+	create.ReplayReason = "Each call mints a new trust entry."
+	create.Input, create.Output = "gateways.NewTrust", "gateways.Trust"
+
+	list.Action, list.Trust = "TrustList", TrustList
+	list.Idempotency, list.Output = "none", "gateways.TrustSet"
+
+	remove.Action, remove.Trust = "TrustDelete", TrustDelete
+	remove.Write, remove.Idempotency = true, "exempt"
+	remove.ReplayReason = "Deleting twice reports not found."
+	remove.Input, remove.Output = "gateways.TrustRef", "gateways.Deleted"
+
+	return []Operation{create, list, remove}
 }
 
 func TestFederatedManifestValidatesAndRoundTrips(t *testing.T) {

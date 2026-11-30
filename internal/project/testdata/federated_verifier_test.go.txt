@@ -350,3 +350,28 @@ func TestFederatedKeySetStalenessAndBudget(t *testing.T) {
 		t.Fatal("the budget did not recover")
 	}
 }
+
+// A consumed token id is kept past the last moment checkTime still accepts
+// the token, whatever leeway the composition configured; otherwise the purge
+// of expired ids would let a replay through.
+func TestFederatedTokenIDRetention(t *testing.T) {
+	now := time.Now()
+	tok := token{expires: now.Add(time.Hour)}
+
+	for _, leeway := range []time.Duration{
+		time.Second, defaultLeeway, 2 * time.Minute, 30 * time.Minute,
+	} {
+		last := tok.expires.Add(leeway)
+		if err := tok.checkTime(last, leeway); err != nil {
+			t.Fatal(leeway, "last accepted moment:", err)
+		}
+
+		if err := tok.checkTime(last.Add(time.Second), leeway); err == nil {
+			t.Fatal(leeway, "accepted after the leeway")
+		}
+
+		if retained := jtiRetention(tok, leeway); !retained.After(last) {
+			t.Fatal(leeway, "token id purged while still acceptable")
+		}
+	}
+}

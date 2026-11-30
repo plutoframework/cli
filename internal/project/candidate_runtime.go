@@ -77,6 +77,10 @@ jobspostgres "github.com/plutoframework/pluto-jobs/stores/postgres"
 		internalImports = append(internalImports, "storage/machineauth")
 	}
 
+	if m.hasTrustOperations() {
+		internalImports = append(internalImports, "scope")
+	}
+
 	if m.AuthEventsOn() && m.HasMachine() {
 		fmt.Fprintf(
 			&source,
@@ -433,6 +437,14 @@ func NewCandidateRuntime(
 		source.WriteString(
 			`
 	adapters := NewAuthoredAdapters(pool)
+`,
+		)
+	}
+
+	if m.hasTrustOperations() {
+		source.WriteString(
+			`
+	trustDB := scope.NewDB(pool)
 `,
 		)
 	}
@@ -888,6 +900,10 @@ func writeAuthoredOperation(
 
 			break
 		}
+	}
+
+	if operation.isTrust() {
+		ports.WriteString("TxDB: trustDB, ")
 	}
 
 	fmt.Fprintf(

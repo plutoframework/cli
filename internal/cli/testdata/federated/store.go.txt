@@ -2,7 +2,6 @@ package gateways
 
 import (
 	"context"
-	"encoding/json"
 
 	models "example.test/gwapp/internal/models/gateways"
 	"example.test/gwapp/internal/scope"
@@ -103,98 +102,4 @@ func (s *Store) Status(
 	})
 
 	return out, err
-}
-
-const principal = "gateways.Gateway"
-
-func trustModel(entry scope.TrustEntry) models.Trust {
-	claims, _ := json.Marshal(entry.Claims)
-
-	return models.Trust{
-		ID:       entry.ID,
-		Issuer:   entry.Issuer,
-		Audience: entry.Audience,
-		Subject:  entry.Subject,
-		Role:     entry.Role,
-		Claims:   claims,
-	}
-}
-
-// TrustCreate stores a trust entry through the generated transaction
-// method, which validates it against the principal's declaration.
-func (s *Store) TrustCreate(
-	ctx context.Context,
-	e scope.Execution,
-	in models.NewTrust,
-) (models.Trust, error) {
-	var out models.Trust
-
-	var claims map[string]string
-
-	if len(in.Claims) != 0 {
-		if err := json.Unmarshal(in.Claims, &claims); err != nil {
-			return out, err
-		}
-	}
-
-	err := s.db.Write(ctx, e, func(ctx context.Context, tx scope.Tx) error {
-		entry, err := tx.CreateTrust(ctx, principal, scope.TrustInput{
-			Issuer:   in.Issuer,
-			Audience: in.Audience,
-			Subject:  in.Subject,
-			Claims:   claims,
-			Role:     in.Role,
-		})
-		if err != nil {
-			return err
-		}
-
-		out = trustModel(entry)
-
-		return nil
-	})
-
-	return out, err
-}
-
-// TrustList lists the trust entries of the verified tenant.
-func (s *Store) TrustList(
-	ctx context.Context,
-	e scope.Execution,
-) (models.TrustSet, error) {
-	var out models.TrustSet
-
-	err := s.db.Read(ctx, e, func(ctx context.Context, tx scope.Tx) error {
-		entries, err := tx.ListTrusts(ctx, principal)
-		if err != nil {
-			return err
-		}
-
-		items := make([]models.Trust, 0, len(entries))
-		for _, entry := range entries {
-			items = append(items, trustModel(entry))
-		}
-
-		out.Entries, err = json.Marshal(items)
-
-		return err
-	})
-
-	return out, err
-}
-
-// TrustDelete removes a trust entry of the verified tenant.
-func (s *Store) TrustDelete(
-	ctx context.Context,
-	e scope.Execution,
-	in models.TrustRef,
-) (models.Deleted, error) {
-	err := s.db.Write(ctx, e, func(ctx context.Context, tx scope.Tx) error {
-		return tx.DeleteTrust(ctx, principal, in.ID)
-	})
-	if err != nil {
-		return models.Deleted{}, err
-	}
-
-	return models.Deleted{ID: in.ID}, nil
 }

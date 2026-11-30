@@ -23,7 +23,7 @@ func federatedFile(t *testing.T, root, fixture, target string) {
 }
 
 // federatedApp generates the gwapp fixture of the machine test with a
-// federated principal and the authored trust administration on top.
+// federated principal; trust administration is generated.
 func federatedApp(t *testing.T) string {
 	t.Helper()
 
@@ -82,7 +82,9 @@ func federatedApp(t *testing.T) string {
 		"internal/storage/machineauth/federated_gen.go",
 		"internal/storage/machineauth/federated_jwt_gen.go",
 		"internal/adapters/gateways/store.go",
-		"internal/logic/gateways/trustcreate.go",
+		"internal/logic/gateways/trustcreate_trust_gen.go",
+		"internal/logic/gateways/trustlist_trust_gen.go",
+		"internal/logic/gateways/trustdelete_trust_gen.go",
 	} {
 		if _, err := os.Stat(filepath.Join(root, path)); err != nil {
 			t.Fatalf("blueprint did not create %s: %v", path, err)
@@ -95,15 +97,6 @@ func federatedApp(t *testing.T) string {
 		t, root, "heartbeat.go.txt", "internal/logic/gateways/heartbeat.go",
 	)
 	machineFile(t, root, "status.go.txt", "internal/logic/gateways/status.go")
-	federatedFile(
-		t, root, "trustcreate.go.txt", "internal/logic/gateways/trustcreate.go",
-	)
-	federatedFile(
-		t, root, "trustlist.go.txt", "internal/logic/gateways/trustlist.go",
-	)
-	federatedFile(
-		t, root, "trustdelete.go.txt", "internal/logic/gateways/trustdelete.go",
-	)
 	federatedFile(
 		t, root, "store.go.txt", "internal/adapters/gateways/store.go",
 	)

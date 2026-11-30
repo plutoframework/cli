@@ -610,16 +610,6 @@ var ErrTrustForbidden = fmt.Errorf(
 	commonDomain.ErrForbidden,
 )
 
-// trustResources maps each federated principal to the admin resource of its
-// trust operations.
-var trustResources = map[string]string{
-{{- range .Manifest.Principals}}
-{{- if .Federated}}
-	{{q .ID}}: {{q .Federated.AdminResource}},
-{{- end}}
-{{- end}}
-}
-
 // inResource records the gate resource of the executing operation in the
 // transaction. Only generated code sets it, from the generated workflow.
 func inResource(
@@ -638,9 +628,7 @@ func inResource(
 // trustAllowed reports whether this transaction belongs to an operation on
 // the principal's admin resource.
 func (t Tx) trustAllowed(principal string) bool {
-	want, ok := trustResources[principal]
-
-	return ok && want != "" && t.scopeResource == want
+	return machinestore.TrustAdminAllowed(principal, t.scopeResource)
 }
 
 // TrustInput is a federated trust entry to create. An empty Audience takes

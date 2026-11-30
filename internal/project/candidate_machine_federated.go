@@ -25,6 +25,9 @@ type federatedPrincipalView struct {
 	Issuers  []string
 	Roles    []string
 	Insert   string
+
+	// AdminResource is the gate resource of trust administration.
+	AdminResource string
 }
 
 func federatedData(m Manifest) []federatedPrincipalView {
@@ -49,6 +52,8 @@ func federatedData(m Manifest) []federatedPrincipalView {
 			Audience: principal.Federated.Audience,
 			Issuers:  principal.Federated.Issuers,
 			Roles:    principal.Federated.Roles,
+
+			AdminResource: principal.Federated.AdminResource,
 			Insert: "INSERT INTO " + quoteIdent(principal.Table) + " (" +
 				quoteIdent(table.TenantColumn) + ", " +
 				quoteIdent(principal.IDColumn) + ", " +

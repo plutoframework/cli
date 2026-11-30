@@ -26,11 +26,13 @@ import (
 //
 // The declaration is the policy envelope. The concrete trust entries (issuer,
 // audience, subject and claim rules, role) are per-tenant rows of a generated
-// forced-RLS table, created, listed and deleted through the generated Tx
-// methods. Those methods work only inside an operation bound to the declared
-// admin resource, and validation requires every operation on that resource to
-// be gated by the declared admin permission, so trust administration cannot
-// be exposed under a weaker gate.
+// forced-RLS table, created, listed and deleted by three generated
+// operations (trust = "create", "list", "delete"; see
+// manifest_federated_trust.go). They sit behind the declared admin
+// permission on the declared admin resource, and the generated Tx methods
+// work only inside an operation on that resource, which validation reserves
+// for those operations, so trust administration cannot be exposed under a
+// weaker gate.
 
 const (
 	maxFederatedRoles   = 16
@@ -276,6 +278,10 @@ func validateFederatedEnrollment(m Manifest, enrolled map[string]string) error {
 		}
 	}
 
+	if err := validateTrustOperations(m); err != nil {
+		return err
+	}
+
 	return validateTrustAdministration(m)
 }
 
@@ -316,13 +322,15 @@ func validateTrustAdministration(m Manifest) error {
 
 		principal, _ := m.PrincipalByID(owner)
 
-		if operation.Public || operation.Scope != "" ||
+		if !operation.isTrust() || operation.Principal != owner ||
+			operation.Public || operation.Scope != "" ||
 			operation.isMachine() ||
 			operation.Permission != principal.Federated.AdminPermission {
 			return fmt.Errorf(
-				"operation %s is on the trust admin resource %q of %s: it "+
-					"must be a protected user operation requiring "+
-					"permission %q",
+				"operation %s is on the trust admin resource %q of %s: "+
+					"only the generated trust operations (trust = "+
+					"\"create\", \"list\" or \"delete\") of that principal "+
+					"may use it, protected by permission %q",
 				operation.ID(),
 				resource,
 				owner,

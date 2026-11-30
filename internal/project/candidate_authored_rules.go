@@ -85,8 +85,7 @@ func addAuthoredRules(
 			lowerAction(operation.Action)
 		gate := base + "_gate_gen.go"
 		workflow := base + "_workflow_gen.go"
-		body := rolesLogicDir + operation.Group + "/" +
-			lowerAction(operation.Action) + ".go"
+		body := operation.logicFile()
 		logicNamespace := module + "/" + rolesLogicDir + operation.Group
 
 		if operation.Scope == ScopeProvision {
@@ -463,12 +462,11 @@ func checkAuthoredBodies(
 	}
 
 	for _, operation := range m.Operations {
-		if operation.Body != BodyAuthored {
+		if operation.Body != BodyAuthored || operation.isTrust() {
 			continue
 		}
 
-		path := rolesLogicDir + operation.Group + "/" +
-			lowerAction(operation.Action) + ".go"
+		path := operation.logicFile()
 		if declared[path+"#"+operation.Action] {
 			continue
 		}

@@ -4,9 +4,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
+
+// sourceFailure matches a compiler, vet or test diagnostic of a Go file.
+var sourceFailure = regexp.MustCompile(`\.go:\d+:\d+|--- FAIL|\nFAIL`)
 
 // The generated external token verifier, key set cache and trust rules have
 // no database dependency, so they run here for real: the managed files of a
@@ -85,13 +89,19 @@ func TestFederatedVerifierRuns(t *testing.T) {
 		if err != nil {
 			text := string(output)
 
-			// Resolving the driver needs the module cache or a network.
-			for _, offline := range []string{
-				"dial tcp", "lookup ", "module lookup disabled",
-				"go: downloading", "permission denied",
-			} {
-				if strings.Contains(text, offline) {
-					t.Skip("the scratch module cannot resolve pgx: " + text)
+			// Only a failure to resolve the driver is skipped: the scratch
+			// module needs the module cache or a network. Any compile, vet
+			// or test failure in the generated files fails, even when the
+			// driver was downloaded first.
+			if !sourceFailure.MatchString(text) {
+				for _, offline := range []string{
+					"dial tcp", "module lookup disabled", "no such host",
+					"i/o timeout", "connection refused",
+					"proxyconnect tcp", "TLS handshake timeout",
+				} {
+					if strings.Contains(text, offline) {
+						t.Skip("the scratch module cannot resolve pgx: " + text)
+					}
 				}
 			}
 

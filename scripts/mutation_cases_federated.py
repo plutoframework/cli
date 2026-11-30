@@ -43,4 +43,11 @@ cases = [
         "return ok",
         "./internal/project#TestFederatedManagedRender",
     ),
+    (
+        "federated token id outlives the configured leeway",
+        "internal/project/templates/candidate_machine_federated.go.tmpl",
+        "return tok.expires.Add(leeway + jtiMargin).UTC()",
+        "return tok.expires.Add(jtiMargin).UTC()",
+        "./internal/project#TestFederatedVerifierRuns",
+    ),
 ]

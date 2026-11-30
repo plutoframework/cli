@@ -50,6 +50,10 @@ type federatedConfig struct {
 	issuers  []string
 	roles    []string
 	insert   string
+
+	// adminResource is the gate resource of the principal's trust
+	// administration operations.
+	adminResource string
 }
 
 var federated = map[string]federatedConfig{
@@ -59,6 +63,8 @@ var federated = map[string]federatedConfig{
 		issuers:  []string{ {{- range $index, $issuer := .Issuers}}{{if $index}}, {{end}}{{q $issuer}}{{end -}} },
 		roles:    []string{ {{- range $index, $role := .Roles}}{{if $index}}, {{end}}{{q $role}}{{end -}} },
 		insert:   {{q .Insert}},
+
+		adminResource: {{q .AdminResource}},
 	},
 {{- end}}
 }
@@ -73,6 +79,18 @@ var (
 
 	claimName = regexp.MustCompile(`^[A-Za-z0-9_:.-]{1,64}$`)
 )
+
+// TrustAdminAllowed reports whether resource is the declared trust admin
+// resource of the principal. The transaction trust methods call it with the
+// gate resource of the executing operation, so they work only inside the
+// generated trust operations, which validation reserves for that resource
+// and gates by the declared admin permission.
+func TrustAdminAllowed(principal, resource string) bool {
+	config, ok := federated[principal]
+
+	return ok && config.adminResource != "" &&
+		resource == config.adminResource
+}
 
 // registeredClaims cannot be used as match rules: the subject has its own
 // rule and the others are checked for every entry.
@@ -554,7 +572,9 @@ func (e *FederatedEnroller) redeem(
 
 	event.TrustID = trustID
 
-	if err := consumeTokenID(ctx, tx, event.Principal, tenant, tok); err != nil {
+	if err := consumeTokenID(
+		ctx, tx, event.Principal, tenant, tok, e.leeway,
+	); err != nil {
 		return none, err
 	}
 
@@ -624,8 +644,11 @@ func liveTrust(
 	return "", reject(reasonRevoked)
 }
 
-// consumeTokenID records the token id for the life of the token, so a
-// replayed token is rejected on every replica. The id is unique per
+// consumeTokenID records the token id for as long as the token can still be
+// accepted, so a replayed token is rejected on every replica. The id is kept
+// until the expiry plus the configured leeway plus a clock-skew margin; the
+// purge below can therefore never drop an id checkTime would still admit,
+// whatever leeway the composition configured. The id is unique per
 // principal and issuer across all tenants: the table's key leaves the tenant
 // out, and a conflict is detected even with another tenant's row, which this
 // transaction cannot see. A token redeemed in one tenant cannot be redeemed
@@ -635,6 +658,7 @@ func consumeTokenID(
 	tx pgx.Tx,
 	principal, tenant string,
 	tok token,
+	leeway time.Duration,
 ) error {
 	if _, err := tx.Exec(
 		ctx,
@@ -652,7 +676,7 @@ func consumeTokenID(
 		principal,
 		tok.issuer,
 		tok.jti,
-		tok.expires.Add(2*defaultLeeway).UTC(),
+		jtiRetention(tok, leeway),
 	)
 	if err != nil {
 		return err
@@ -663,6 +687,12 @@ func consumeTokenID(
 	}
 
 	return nil
+}
+
+// jtiRetention is when a consumed token id may be purged: after the last
+// moment checkTime can still accept the token, plus a clock-skew margin.
+func jtiRetention(tok token, leeway time.Duration) time.Time {
+	return tok.expires.Add(leeway + jtiMargin).UTC()
 }
 
 // newMachineID returns a random version 4 UUID, valid for text and uuid id

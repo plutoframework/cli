@@ -54,9 +54,6 @@ methods = [
   "Create(scope.Execution, models.NewGateway) (models.CreatedGateway, error)",
   "Beat(scope.Execution, models.Beat) (models.Ack, error)",
   "Status(scope.Execution, models.StatusRequest) (models.GatewayStatus, error)",
-  "TrustCreate(scope.Execution, models.NewTrust) (models.Trust, error)",
-  "TrustList(scope.Execution) (models.TrustSet, error)",
-  "TrustDelete(scope.Execution, models.TrustRef) (models.Deleted, error)",
 ]
 
 [[models]]
@@ -189,6 +186,8 @@ query = [{ name = "echo", type = "string", max = 64 }]
 [[operations]]
 group = "gateways"
 action = "TrustCreate"
+trust = "create"
+principal = "gateways.Gateway"
 permission = "gateways.manage"
 write = true
 idempotency = "exempt"
@@ -196,7 +195,6 @@ replay_reason = "An admin registers a trust entry; each call mints a new one."
 body = "authored"
 resource = "gateways.trust"
 resource_policy = "tenant"
-ports = ["gateways.Registry"]
 response = "object"
 input = "gateways.NewTrust"
 output = "gateways.Trust"
@@ -204,18 +202,21 @@ output = "gateways.Trust"
 [[operations]]
 group = "gateways"
 action = "TrustList"
+trust = "list"
+principal = "gateways.Gateway"
 permission = "gateways.manage"
 idempotency = "none"
 body = "authored"
 resource = "gateways.trust"
 resource_policy = "tenant"
-ports = ["gateways.Registry"]
 response = "object"
 output = "gateways.TrustSet"
 
 [[operations]]
 group = "gateways"
 action = "TrustDelete"
+trust = "delete"
+principal = "gateways.Gateway"
 permission = "gateways.manage"
 write = true
 idempotency = "exempt"
@@ -223,7 +224,6 @@ replay_reason = "Deleting a trust entry twice reports not found."
 body = "authored"
 resource = "gateways.trust"
 resource_policy = "tenant"
-ports = ["gateways.Registry"]
 response = "object"
 input = "gateways.TrustRef"
 output = "gateways.Deleted"
