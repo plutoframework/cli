@@ -73,6 +73,7 @@ func TestFederatedVerifierRuns(t *testing.T) {
 	run := func(args ...string) string {
 		command := exec.Command("go", args...)
 		command.Dir = root
+
 		command.Env = append(
 			os.Environ(),
 			"GOFLAGS=-mod=mod",

@@ -154,6 +154,7 @@ func addAuthoredRules(
 			rules.managed[machineFederatedFile] = true
 			rules.managed[machineJWTFile] = true
 		}
+
 		rules.addCapability(
 			module+"/internal/ports/machineauth",
 			"NewVerified",
