@@ -314,10 +314,19 @@ func TestFederatedManagedRender(t *testing.T) {
 		}
 	}
 
-	runtime := string(first["internal/app/candidate_operations_gen.go"])
+	runtime := string(first[candidateRuntimeFile])
 	if !strings.Contains(runtime, "machineauth.NewFederatedEnroller(") ||
 		!strings.Contains(runtime, "Federation()") {
 		t.Fatal("runtime does not compose the federated enroller")
+	}
+
+	// The root factory builds the trust transaction opener once; the shard of
+	// the trust operations receives it as their TxDB port.
+	shard := string(first[candidateShardPath("gateways")])
+	if !strings.Contains(runtime, "trustDB := scope.NewDB(pool)") ||
+		!strings.Contains(shard, "trustDB := b.trustDB") ||
+		!strings.Contains(shard, "TxDB: trustDB,") {
+		t.Fatal("trust operations are not wired to the shared trust DB")
 	}
 
 	for _, table := range m.Tables {

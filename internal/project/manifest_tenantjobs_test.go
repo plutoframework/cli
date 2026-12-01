@@ -312,7 +312,8 @@ func TestTenantJobManagedOutput(t *testing.T) {
 		t.Fatalf("tenant job body must have no request model:\n%s", contract)
 	}
 
-	app := string(files["internal/app/candidate_operations_gen.go"])
+	app := string(files[candidateRuntimeFile]) +
+		string(files["internal/app/candidate_operations_orgs_gen.go"])
 	for _, want := range []string{
 		"func (r *CandidateRuntime) Schedule(",
 		"tenantindex.NewQueue(pool)",

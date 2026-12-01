@@ -14,7 +14,9 @@ import (
 // commit that preceded the feature, for the files whose templates the feature
 // touches: the scope package, the composition and the machine files. They
 // were reproduced from a `git archive` of base commit 4fd7aa7: rendering the
-// same two fixtures there yields every line of the file.
+// same two fixtures there yields every line of the file. The composition
+// lines are the root factory and the group shards of default branch commit
+// b3fa938, which split the single factory file that 4fd7aa7 rendered.
 func TestNonFederatedOutputIsByteIdentical(t *testing.T) {
 	data, err := os.ReadFile("testdata/non_federated_digests.txt")
 	if err != nil {

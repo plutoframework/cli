@@ -729,11 +729,17 @@ import domain "example.test/candidate/internal/domain/sales"
 
 var evaluate = domain.EvaluateInvoice
 `,
-		"internal/app/candidate_operations_gen.go": `package app
+		candidateRuntimeFile: `package app
 
 import domain "example.test/candidate/internal/domain/sales"
 
 var machine = domain.NewInvoiceMachine
+`,
+		candidateShardPath("sales"): `package app
+
+import domain "example.test/candidate/internal/domain/sales"
+
+var shardMachine = domain.NewInvoiceMachine
 `,
 
 		"internal/domain/sales/ignored_test.go": `package sales
@@ -755,22 +761,26 @@ var captured = RehydrateInvoice
 }
 
 func TestCandidateUnsafeCannotHideInManagedFile(t *testing.T) {
-	path := "internal/app/candidate_operations_gen.go"
-	root := candidateReviewFixture(
-		t,
-		map[string]string{path: `package app
+	for _, path := range []string{
+		candidateRuntimeFile,
+		candidateShardPath("sales"),
+	} {
+		root := candidateReviewFixture(
+			t,
+			map[string]string{path: `package app
 
 import _ "unsafe"
 `},
-	)
+		)
 
-	diagnostics, _ := inspectCandidateBoundaries(
-		root,
-		candidateReviewModule,
-		[]byte(candidateReviewMetadata(t)),
-	)
-	if !candidateReviewHas(diagnostics, "ARCH605", path) {
-		t.Fatalf("managed marker hid unsafe: %+v", diagnostics)
+		diagnostics, _ := inspectCandidateBoundaries(
+			root,
+			candidateReviewModule,
+			[]byte(candidateReviewMetadata(t)),
+		)
+		if !candidateReviewHas(diagnostics, "ARCH605", path) {
+			t.Fatalf("managed marker hid unsafe in %s: %+v", path, diagnostics)
+		}
 	}
 }
 

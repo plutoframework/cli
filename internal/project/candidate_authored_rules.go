@@ -18,8 +18,6 @@ const (
 	roleLogic   = "logic"
 	roleAdapter = "adapter"
 
-	candidateFactory = "internal/app/candidate_operations_gen.go"
-
 	candidateAdaptersFile = "internal/app/candidate_adapters_gen.go"
 	corePagination        = "github.com/plutoframework/pluto-core/pagination"
 	coreState             = "github.com/plutoframework/pluto-core/state"
@@ -165,9 +163,11 @@ func addAuthoredRules(
 	rules.addCapability(
 		scopeNamespace,
 		"NewDB",
-		candidateFactory,
-		candidateAdaptersFile,
-		scopetestFile,
+		append(
+			candidateFactoryPaths(m.Operations),
+			candidateAdaptersFile,
+			scopetestFile,
+		)...,
 	)
 
 	queryOwners := []string{}
