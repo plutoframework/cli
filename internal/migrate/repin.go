@@ -87,6 +87,10 @@ func Repin(root string, pinned project.BoundaryProfile, sums []byte) (
 		return nil, err
 	}
 
+	if err := retireLegacyFactory(workspace); err != nil {
+		return nil, err
+	}
+
 	if err := refreshDocuments(workspace, next); err != nil {
 		return nil, err
 	}
