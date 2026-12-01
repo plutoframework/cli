@@ -1,0 +1,617 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"example.test/scimapp/internal/access"
+	scimadapters "example.test/scimapp/internal/adapters/scim"
+	"example.test/scimapp/internal/features"
+	models "example.test/scimapp/internal/models/scim"
+	scimports "example.test/scimapp/internal/ports/scim"
+	"example.test/scimapp/internal/scope"
+	"example.test/scimapp/internal/transport"
+
+	"github.com/go-chi/chi/v5"
+	plutoauth "github.com/plutoframework/pluto-auth"
+	"github.com/plutoframework/pluto-auth/httpauth"
+	"github.com/plutoframework/pluto-auth/stores/memory"
+	rbac "github.com/plutoframework/pluto-rbac"
+)
+
+const scimOrigin = "http://127.0.0.1:8080"
+
+// spyDirectory counts every call that reaches authored code behind the
+// generated gate.
+type spyDirectory struct {
+	scimports.Directory
+	calls atomic.Int64
+}
+
+func (s *spyDirectory) List(
+	ctx context.Context,
+	e scope.Execution,
+	in models.UserFilter,
+) ([]models.User, int64, error) {
+	s.calls.Add(1)
+
+	return s.Directory.List(ctx, e, in)
+}
+
+func (s *spyDirectory) Get(
+	ctx context.Context,
+	e scope.Execution,
+	in models.UserID,
+) (models.User, bool, error) {
+	s.calls.Add(1)
+
+	return s.Directory.Get(ctx, e, in)
+}
+
+func (s *spyDirectory) Create(
+	ctx context.Context,
+	e scope.Execution,
+	in models.NewUser,
+) (models.User, bool, error) {
+	s.calls.Add(1)
+
+	return s.Directory.Create(ctx, e, in)
+}
+
+func (s *spyDirectory) Patch(
+	ctx context.Context,
+	e scope.Execution,
+	in models.UserPatch,
+) (models.User, bool, error) {
+	s.calls.Add(1)
+
+	return s.Directory.Patch(ctx, e, in)
+}
+
+type scimFixture struct {
+	t            *testing.T
+	handler      http.Handler
+	integrations *plutoauth.Integrations
+	manager      *plutoauth.Manager
+	directory    *spyDirectory
+	policy       *rbac.Policy
+}
+
+// scimApp composes the generated group builders and routes over in-memory
+// token and session stores. No database is involved: the SCIM directory is an
+// in-memory adapter, and token lookups use the memory integration store.
+func scimApp(t *testing.T) *scimFixture {
+	t.Helper()
+
+	policy, err := access.NewPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessions, err := memory.New(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	manager, err := plutoauth.New(sessions, plutoauth.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tokens, err := memory.NewIntegrationStore(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	integrations, err := plutoauth.NewIntegrations(tokens, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(
+		w http.ResponseWriter,
+		r *http.Request,
+		status int,
+		code string,
+	) {
+		transport.Error(w, r, status, code)
+	}
+
+	sessionTransport, err := httpauth.New(manager, httpauth.Config{
+		TrustedOrigins: []string{scimOrigin},
+		AllowBearer:    true,
+		WriteError:     write,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serviceTransport, err := httpauth.New(manager, httpauth.Config{
+		TrustedOrigins: []string{scimOrigin},
+		Integrations:   integrations,
+		WriteError:     write,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adapters := NewAuthoredAdapters(nil)
+	directory := &spyDirectory{Directory: adapters.ScimDirectory}
+	adapters.ScimDirectory = directory
+
+	runtime := &CandidateRuntime{}
+	build := candidateBuild{
+		runtime:  runtime,
+		policy:   policy,
+		adapters: adapters,
+	}
+
+	if err := buildCandidateScimOperations(build); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := buildCandidateScimauditOperations(build); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := transport.Registrar{
+		Router:   chi.NewRouter(),
+		Features: features.New(nil),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Policy:   policy,
+		Sessions: sessionTransport,
+		Services: serviceTransport,
+	}
+
+	registerCandidateScimRoutes(reg, runtime, 1<<16)
+	registerCandidateScimauditRoutes(reg, runtime, 1<<16)
+
+	return &scimFixture{
+		t:            t,
+		handler:      reg.Router,
+		integrations: integrations,
+		manager:      manager,
+		directory:    directory,
+		policy:       policy,
+	}
+}
+
+func (f *scimFixture) issue(
+	tenant, principal string,
+) plutoauth.IssuedIntegrationToken {
+	f.t.Helper()
+
+	issued, err := f.integrations.Issue(context.Background(), tenant, principal)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+
+	return issued
+}
+
+type scimCall struct {
+	method, path, body string
+	header             http.Header
+}
+
+func (f *scimFixture) do(call scimCall) *httptest.ResponseRecorder {
+	f.t.Helper()
+
+	request := httptest.NewRequest(
+		call.method,
+		call.path,
+		strings.NewReader(call.body),
+	)
+
+	for name, values := range call.header {
+		for _, value := range values {
+			request.Header.Add(name, value)
+		}
+	}
+
+	recorder := httptest.NewRecorder()
+	f.handler.ServeHTTP(recorder, request)
+
+	return recorder
+}
+
+func bearer(secret string) http.Header {
+	return http.Header{"Authorization": {"Bearer " + secret}}
+}
+
+const scimUsers = "/scim/v2/Users"
+
+func TestSCIMTokenSucceedsWithExactWire(t *testing.T) {
+	f := scimApp(t)
+	token := f.issue("tenant-a", "scim")
+
+	created := f.do(scimCall{
+		method: "POST", path: scimUsers, header: bearer(token.Secret),
+		body: `{"userName":"ada","displayName":"Ada"}`,
+	})
+	if created.Code != 201 ||
+		created.Header().Get("Content-Type") != "application/scim+json" {
+		t.Fatalf("create: %d %v", created.Code, created.Header())
+	}
+
+	want := `{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],` +
+		`"id":"u1","userName":"ada","displayName":"Ada","active":true}`
+	if created.Body.String() != want {
+		t.Fatalf(
+			"create body is not exactly the authored bytes:\n%s",
+			created.Body,
+		)
+	}
+
+	if strings.Contains(created.Body.String(), `"data"`) {
+		t.Fatal("the default envelope was applied")
+	}
+
+	listed := f.do(scimCall{
+		method: "GET", path: scimUsers + `?filter=userName+eq+%22ada%22`,
+		header: bearer(token.Secret),
+	})
+	if listed.Code != 200 || !strings.Contains(
+		listed.Body.String(), `"totalResults":1`,
+	) {
+		t.Fatalf("list: %d %s", listed.Code, listed.Body)
+	}
+
+	fetched := f.do(scimCall{
+		method: "GET", path: scimUsers + "/u1", header: bearer(token.Secret),
+	})
+	if fetched.Code != 200 || fetched.Body.String() != want {
+		t.Fatalf("get: %d %s", fetched.Code, fetched.Body)
+	}
+
+	patched := f.do(scimCall{
+		method: "PATCH", path: scimUsers + "/u1", header: bearer(token.Secret),
+		body: `{"Operations":[{"op":"replace","path":"active","value":false}]}`,
+	})
+	if patched.Code != 200 ||
+		!strings.Contains(patched.Body.String(), `"active":false`) {
+		t.Fatalf("patch: %d %s", patched.Code, patched.Body)
+	}
+}
+
+func TestSCIMErrorResponsesAreAuthoredBytes(t *testing.T) {
+	f := scimApp(t)
+	token := f.issue("tenant-a", "scim")
+
+	missing := f.do(scimCall{
+		method: "GET",
+		path:   scimUsers + "/nobody",
+		header: bearer(token.Secret),
+	})
+	want := `{"detail":"user not found",` +
+		`"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],` +
+		`"status":"404"}`
+
+	if missing.Code != 404 || missing.Body.String() != want ||
+		missing.Header().Get("Content-Type") != "application/scim+json" {
+		t.Fatalf(
+			"authored error: %d %v %s",
+			missing.Code,
+			missing.Header(),
+			missing.Body,
+		)
+	}
+
+	bad := f.do(scimCall{
+		method: "GET",
+		path:   scimUsers + "?filter=nope",
+		header: bearer(token.Secret),
+	})
+	if bad.Code != 400 ||
+		!strings.Contains(bad.Body.String(), "unsupported filter") ||
+		strings.Contains(bad.Body.String(), `"request_id"`) {
+		t.Fatalf("authored 400: %d %s", bad.Code, bad.Body)
+	}
+}
+
+func TestSCIMRejectedCallersNeverReachAuthoredCode(t *testing.T) {
+	f := scimApp(t)
+	good := f.issue("tenant-a", "scim")
+	other := f.issue("tenant-b", "scim")
+	wrong := f.issue("tenant-a", "scim_audit")
+	revoked := f.issue("tenant-a", "scim")
+
+	if err := f.integrations.Revoke(
+		context.Background(),
+		revoked.Token.ID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	user, err := f.manager.Start(context.Background(), "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withTenant := func(header http.Header, tenant string) http.Header {
+		header.Set("X-Tenant-ID", tenant)
+
+		return header
+	}
+
+	cookie := http.Header{
+		"Cookie": {httpauth.CookieName + "=" + user.Token},
+	}
+	cookieAndToken := bearer(good.Secret)
+	cookieAndToken.Set("Cookie", httpauth.CookieName+"="+user.Token)
+
+	cases := map[string]struct {
+		header http.Header
+		status int
+	}{
+		"no credential":     {http.Header{}, 401},
+		"unknown token":     {bearer("not-a-token"), 401},
+		"revoked token":     {bearer(revoked.Secret), 401},
+		"session cookie":    {cookie, 401},
+		"cookie with token": {cookieAndToken, 401},
+		"user bearer token": {bearer(user.Token), 401},
+		"another tenant": {
+			withTenant(bearer(other.Secret), "tenant-a"),
+			403,
+		},
+		"other principal": {bearer(wrong.Secret), 403},
+		"basic scheme": {
+			http.Header{"Authorization": {"Basic " + good.Secret}},
+			401,
+		},
+		"two authorizations": {
+			http.Header{
+				"Authorization": {
+					"Bearer " + good.Secret,
+					"Bearer " + good.Secret,
+				},
+			},
+			401,
+		},
+		"tenant header clash": {
+			withTenant(bearer(good.Secret), "tenant-b"),
+			403,
+		},
+	}
+
+	for name, tc := range cases {
+		for _, call := range []scimCall{
+			{method: "GET", path: scimUsers},
+			{method: "GET", path: scimUsers + "/u1"},
+			{method: "POST", path: scimUsers, body: `{"userName":"eve"}`},
+			{method: "PATCH", path: scimUsers + "/u1", body: `{}`},
+		} {
+			call.header = tc.header
+			response := f.do(call)
+
+			if response.Code != tc.status {
+				t.Fatalf(
+					"%s %s %s: %d %s",
+					name,
+					call.method,
+					call.path,
+					response.Code,
+					response.Body,
+				)
+			}
+
+			if !strings.Contains(response.Body.String(), `"error"`) {
+				t.Fatalf(
+					"%s: a rejection keeps the default envelope: %s",
+					name,
+					response.Body,
+				)
+			}
+		}
+	}
+
+	if calls := f.directory.calls.Load(); calls != 0 {
+		t.Fatalf("authored code ran %d times for rejected callers", calls)
+	}
+}
+
+func TestSCIMTenantBindingComesFromTheToken(t *testing.T) {
+	f := scimApp(t)
+	a := f.issue("tenant-a", "scim")
+	b := f.issue("tenant-b", "scim")
+
+	f.do(scimCall{
+		method: "POST", path: scimUsers, header: bearer(a.Secret),
+		body: `{"userName":"ada"}`,
+	})
+
+	// The same tenant, named explicitly, is accepted.
+	named := bearer(a.Secret)
+	named.Set("X-Tenant-ID", "tenant-a")
+
+	if response := f.do(scimCall{
+		method: "GET", path: scimUsers + "/u1", header: named,
+	}); response.Code != 200 {
+		t.Fatalf("explicit tenant: %d %s", response.Code, response.Body)
+	}
+
+	// Tenant B sees none of tenant A's users.
+	if response := f.do(scimCall{
+		method: "GET", path: scimUsers + "/u1", header: bearer(b.Secret),
+	}); response.Code != 404 {
+		t.Fatalf("cross tenant read: %d %s", response.Code, response.Body)
+	}
+}
+
+func TestSCIMRoutesAreMarkedPerOperationAndPerGroup(t *testing.T) {
+	f := scimApp(t)
+	service := f.issue("tenant-a", "scim")
+	audit := f.issue("tenant-a", "scim_audit")
+
+	whoami := f.do(scimCall{
+		method: "GET", path: "/scim/v2/Audit", header: bearer(audit.Secret),
+	})
+	if whoami.Code != 200 ||
+		whoami.Body.String() != `{"data":{"tenant":"tenant-a"}}`+"\n" {
+		t.Fatalf("audit token: %d %s", whoami.Code, whoami.Body)
+	}
+
+	if response := f.do(scimCall{
+		method: "GET", path: "/scim/v2/Audit", header: bearer(service.Secret),
+	}); response.Code != 403 {
+		t.Fatalf(
+			"scim token on audit route: %d %s",
+			response.Code,
+			response.Body,
+		)
+	}
+
+	if response := f.do(scimCall{
+		method: "GET", path: scimUsers, header: bearer(audit.Secret),
+	}); response.Code != 403 {
+		t.Fatalf(
+			"audit token on scim route: %d %s",
+			response.Code,
+			response.Body,
+		)
+	}
+}
+
+func TestSCIMPrincipalHasExactlyItsRolePermissions(t *testing.T) {
+	f := scimApp(t)
+
+	for _, tc := range []struct {
+		principal  string
+		permission rbac.PermissionID
+		allowed    bool
+	}{
+		{"scim", "scim.users.read", true},
+		{"scim", "scim.users.write", true},
+		{"scim", "scim.audit.read", false},
+		{"scim_audit", "scim.audit.read", true},
+		{"scim_audit", "scim.users.read", false},
+		{"scim_audit", "scim.users.write", false},
+	} {
+		authorizer, err := access.NewServiceAuthorizer(f.policy, tc.principal)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = authorizer.Authorize(context.Background(), rbac.Request{
+			SubjectID:  "token-1",
+			Scope:      rbac.Scope{TenantID: "tenant-a"},
+			Permission: tc.permission,
+		})
+		if (err == nil) != tc.allowed {
+			t.Fatalf(
+				"%s %s: allowed=%t err=%v",
+				tc.principal,
+				tc.permission,
+				tc.allowed,
+				err,
+			)
+		}
+
+		// No tenant, no authority.
+		if err := authorizer.Authorize(context.Background(), rbac.Request{
+			SubjectID: "token-1", Permission: tc.permission,
+		}); err == nil {
+			t.Fatalf(
+				"%s %s: authorized without a tenant",
+				tc.principal,
+				tc.permission,
+			)
+		}
+	}
+
+	if _, err := access.NewServiceAuthorizer(f.policy, "unknown"); err == nil {
+		t.Fatal("an undeclared principal got an authorizer")
+	}
+}
+
+func TestSCIMWireBodyBoundAndHeadersStripped(t *testing.T) {
+	f := scimApp(t)
+	token := f.issue("tenant-a", "scim")
+
+	large := f.do(scimCall{
+		method: "POST", path: scimUsers, header: bearer(token.Secret),
+		body: `{"userName":"` + strings.Repeat("a", 1<<17) + `"}`,
+	})
+	if large.Code != 413 {
+		t.Fatalf("oversized body: %d", large.Code)
+	}
+
+	if bytes.Contains(large.Body.Bytes(), []byte(token.Secret)) {
+		t.Fatal("a response echoed the credential")
+	}
+}
+
+func TestSCIMWriteWireChecksAuthoredResponses(t *testing.T) {
+	request := httptest.NewRequest("GET", "/", nil)
+
+	write := func(
+		status int,
+		contentType string,
+		header http.Header,
+		body string,
+	) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		transport.WriteWire(
+			recorder, request, status, contentType, header, []byte(body),
+		)
+
+		return recorder
+	}
+
+	exact := write(
+		207,
+		"application/scim+json",
+		http.Header{"ETag": {`W/"1"`}},
+		"{}",
+	)
+	if exact.Code != 207 || exact.Body.String() != "{}" ||
+		exact.Header().Get("Content-Type") != "application/scim+json" ||
+		exact.Header().Get("ETag") != `W/"1"` {
+		t.Fatalf("exact wire: %d %v %q", exact.Code, exact.Header(), exact.Body)
+	}
+
+	bare := write(200, "", nil, "<html>")
+	if _, set := bare.Header()["Content-Type"]; set &&
+		len(bare.Header()["Content-Type"]) != 0 {
+		t.Fatalf("an unset Content-Type was sniffed: %v", bare.Header())
+	}
+
+	tooMany := http.Header{}
+	for _, name := range []string{
+		"A", "B", "C", "D", "E", "F", "G", "H", "I",
+	} {
+		tooMany.Set("X-"+name, "1")
+	}
+
+	for name, response := range map[string]*httptest.ResponseRecorder{
+		"status below range": write(99, "text/plain", nil, "x"),
+		"status above range": write(600, "text/plain", nil, "x"),
+		"informational":      write(101, "text/plain", nil, "x"),
+		"reserved header": write(
+			200, "text/plain", http.Header{"Set-Cookie": {"a=b"}}, "x",
+		),
+		"framing header": write(
+			200, "text/plain", http.Header{"Content-Length": {"1"}}, "x",
+		),
+		"split header value": write(
+			200, "text/plain", http.Header{"X-A": {"a\r\nX-B: b"}}, "x",
+		),
+		"too many headers":   write(200, "text/plain", tooMany, "x"),
+		"split content type": write(200, "a\r\nX: b", nil, "x"),
+	} {
+		if response.Code != 500 ||
+			!strings.Contains(response.Body.String(), "internal_error") {
+			t.Fatalf("%s: %d %s", name, response.Code, response.Body)
+		}
+	}
+}
+
+var _ = scimadapters.NewStore

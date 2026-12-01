@@ -45,9 +45,15 @@ type Operation struct {
 
 	// Machine identity; see manifest_machine.go. Auth is
 	// "machine:<principal>" and Principal names the principal an enroll
-	// operation activates.
+	// operation activates. Auth is "integration:<name>" for an
+	// integration-token operation; see manifest_integration.go.
 	Auth      string `toml:"auth,omitempty"`
 	Principal string `toml:"principal,omitempty"`
+
+	// Wire "custom" hands the HTTP response to authored code: status,
+	// Content-Type and body are exactly what the body returns; see
+	// manifest_wire.go.
+	Wire string `toml:"wire,omitempty"`
 
 	// Trust marks a generated federated trust administration operation:
 	// "create", "list" or "delete". Its body is generated, never authored;
@@ -86,6 +92,8 @@ func (o Operation) Endpoint() Endpoint {
 		Public:      o.Public,
 		Scope:       scope,
 		Machine:     machine,
+		Service:     o.IntegrationName(),
+		Wire:        o.Wire,
 		Collection:  o.Collection,
 		Method:      method,
 		Path:        "/operation",
@@ -142,6 +150,8 @@ func (m Manifest) OperationEndpoint(entry Endpoint) (Endpoint, error) {
 	entry.Public = operation.Public
 	entry.Scope = operation.Endpoint().Scope
 	entry.Machine = operation.Endpoint().Machine
+	entry.Service = operation.Endpoint().Service
+	entry.Wire = operation.Wire
 
 	if operation.Feature != "" || operation.ClientVisible {
 		entry.Feature = operation.Feature

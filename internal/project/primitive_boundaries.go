@@ -71,6 +71,7 @@ func inspectPrimitiveBoundaries(
 
 	if len(declaration.Deliveries) > 0 {
 		tenantJobFiles[deliveryWiringFile] = true
+		tenantJobFiles[scopeDeliveryFile] = true
 	}
 
 	for _, delivery := range declaration.Deliveries {

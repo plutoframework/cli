@@ -276,11 +276,11 @@ func TestDeliveryGeneratedCodeNeverLogsThePayload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	scope := string(files[scopeFile])
+	scope := string(files[scopeDeliveryFile])
 	start := strings.Index(scope, "// ErrDeliveryMessage")
-	end := strings.Index(scope, "// Bind is a capability")
+	end := len(scope)
 
-	if start < 0 || end < start {
+	if start < 0 {
 		t.Fatal("scope lacks the delivery enqueue")
 	}
 

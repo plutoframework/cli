@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-{{- if not .Authored.EachTenant}}
+{{- if and (not .Authored.EachTenant) (not .Authored.Wire)}}
 	models "{{.Module}}/internal/models/{{.Group}}"
 {{- end}}
 {{- if .Authored.Pagination}}
@@ -35,7 +35,7 @@ func {{.Action}}(
 	e scope.{{if .Authored.Provision}}Provisioning{{else}}Execution{{end}},
 	p {{.Action}}Ports,
 {{- if not .Authored.EachTenant}}
-	in models.{{.Action}}Request,
+	in {{.Authored.Request}},
 {{- if .Authored.IsStream}}
 	stream scope.Stream[{{.Authored.StreamIn}}, {{.Authored.StreamOut}}],
 {{- end}}

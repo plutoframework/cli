@@ -121,13 +121,13 @@ func DeliverySenderStubs(
 
 // deliveryFile reports whether path is a generated file of a declared
 // delivery that legitimately handles pluto-jobs deliveries: its worker
-// handler and the app wiring that binds it.
+// handler, the app wiring that binds it and the scope Tx enqueue.
 func (m Manifest) deliveryFile(path string) bool {
 	if !m.HasDeliveries() {
 		return false
 	}
 
-	if path == deliveryWiringFile {
+	if path == deliveryWiringFile || path == scopeDeliveryFile {
 		return true
 	}
 

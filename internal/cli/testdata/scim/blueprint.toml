@@ -1,0 +1,179 @@
+# A SCIM 2.0 style user directory: a service principal provisions users with
+# an integration token and the protocol fixes its own wire format.
+
+[[roles]]
+id = "scim_service"
+name = "SCIM provisioning client"
+description = "Service role of the identity provider's SCIM client."
+permissions = ["scim.users.read", "scim.users.write"]
+
+[[roles]]
+id = "scim_auditor"
+name = "SCIM auditor"
+description = "Service role that may read the audit stream only."
+permissions = ["scim.audit.read"]
+
+# Every operation of group scim is marked at once; the audit route below is
+# marked on its own operation.
+[[integrations]]
+name = "scim"
+role = "scim_service"
+groups = ["scim"]
+
+[[integrations]]
+name = "scim_audit"
+role = "scim_auditor"
+
+[[models]]
+id = "scim.User"
+fields = [
+  "id:string",
+  "user_name:string",
+  "display_name:string",
+  "active:bool",
+]
+
+[[models]]
+id = "scim.UserFilter"
+fields = ["user_name:string", "start:int64", "count:int64"]
+
+[[models]]
+id = "scim.UserID"
+fields = ["id:string"]
+
+[[models]]
+id = "scim.NewUser"
+fields = ["user_name:string", "display_name:string", "active:bool"]
+
+[[models]]
+id = "scim.UserPatch"
+fields = [
+  "id:string",
+  "display_name:string",
+  "active:bool",
+  "set_display_name:bool",
+  "set_active:bool",
+]
+
+[[ports]]
+id = "scim.Directory"
+adapter = "scim.Store"
+methods = [
+  "List(scope.Execution, models.UserFilter) ([]models.User, int64, error)",
+  "Get(scope.Execution, models.UserID) (models.User, bool, error)",
+  "Create(scope.Execution, models.NewUser) (models.User, bool, error)",
+  "Patch(scope.Execution, models.UserPatch) (models.User, bool, error)",
+]
+
+[[operations]]
+group = "scim"
+action = "ListUsers"
+permission = "scim.users.read"
+idempotency = "none"
+body = "authored"
+wire = "custom"
+resource = "scim.users"
+resource_policy = "tenant"
+ports = ["scim.Directory"]
+
+[[operations]]
+group = "scim"
+action = "GetUser"
+permission = "scim.users.read"
+idempotency = "none"
+body = "authored"
+wire = "custom"
+resource = "scim.users"
+resource_policy = "tenant"
+ports = ["scim.Directory"]
+
+[[operations]]
+group = "scim"
+action = "CreateUser"
+permission = "scim.users.write"
+write = true
+idempotency = "exempt"
+replay_reason = "SCIM clients reconcile by userName; a duplicate is a 409."
+body = "authored"
+wire = "custom"
+resource = "scim.users"
+resource_policy = "tenant"
+ports = ["scim.Directory"]
+
+[[operations]]
+group = "scim"
+action = "PatchUser"
+permission = "scim.users.write"
+write = true
+idempotency = "exempt"
+replay_reason = "A SCIM patch sets values, so applying it twice is the same."
+body = "authored"
+wire = "custom"
+resource = "scim.users"
+resource_policy = "tenant"
+ports = ["scim.Directory"]
+
+# The audit route keeps the default JSON envelope: an integration token does
+# not require a custom wire profile.
+[[models]]
+id = "scimaudit.Identity"
+fields = ["tenant:string"]
+
+[[operations]]
+group = "scimaudit"
+action = "Whoami"
+auth = "integration:scim_audit"
+permission = "scim.audit.read"
+idempotency = "none"
+body = "authored"
+resource = "scimaudit.stream"
+resource_policy = "tenant"
+response = "object"
+output = "scimaudit.Identity"
+
+[[endpoints]]
+group = "scimaudit"
+action = "Whoami"
+operation = "scimaudit.Whoami"
+method = "GET"
+path = "/scim/v2/Audit"
+name = "Audit identity"
+description = "Reports the tenant an audit token is bound to."
+
+[[endpoints]]
+group = "scim"
+action = "ListUsers"
+operation = "scim.ListUsers"
+method = "GET"
+path = "/scim/v2/Users"
+name = "List users"
+description = "SCIM user list with an optional userName eq filter."
+
+[[endpoints]]
+group = "scim"
+action = "GetUser"
+operation = "scim.GetUser"
+method = "GET"
+path = "/scim/v2/Users/{id}"
+name = "Get user"
+description = "SCIM user by id."
+
+[[endpoints]]
+group = "scim"
+action = "CreateUser"
+operation = "scim.CreateUser"
+method = "POST"
+path = "/scim/v2/Users"
+name = "Create user"
+description = "SCIM user creation."
+
+[[endpoints]]
+group = "scim"
+action = "PatchUser"
+operation = "scim.PatchUser"
+method = "PATCH"
+path = "/scim/v2/Users/{id}"
+name = "Patch user"
+description = "SCIM user patch of displayName and active."
+
+[authored]

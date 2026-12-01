@@ -37,7 +37,10 @@ managed files (see [CANDIDATE.md](CANDIDATE.md#regenerating-managed-files)).
 
 The candidate profile (explicit boundary profile, `pluto migrate`, authored
 seams, memberships, system and cross-group transaction seams) is documented in
-[CANDIDATE.md](CANDIDATE.md).
+[CANDIDATE.md](CANDIDATE.md). Tenant-scoped integration-token principals
+(`[[integrations]]`, `auth = "integration:<name>"`) and the per-operation custom
+wire profile (`wire = "custom"`) are documented in
+[INTEGRATIONS.md](INTEGRATIONS.md).
 
 ## Interactive terminal wizard
 

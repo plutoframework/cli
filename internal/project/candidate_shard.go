@@ -268,6 +268,8 @@ func candidateGroupWiring(m Manifest, group string) (string, error) {
 			}
 		case operation.isMachine():
 			writeMachineOperation(&wiring, operation)
+		case operation.isIntegration():
+			writeServiceOperation(&wiring, operation, index)
 		case operation.isAuthored():
 			writeAuthoredOperation(&wiring, operation, index)
 		default:
@@ -608,6 +610,93 @@ func writeAuthoredOperation(
 		`
 	runtime.Operations.%[1]s = %[2]soperations.New%[3]s(
 		gate%[4]s,
+		%[2]slogic.%[3]sPorts{%[5]s},
+	)
+`,
+		symbol(operation.Endpoint()),
+		operation.Group,
+		operation.Action,
+		suffix,
+		candidatePortLiteral(ports.String()),
+	)
+}
+
+// writeServiceOperation wires one integration-token operation: a service
+// authorizer that grants exactly the mapped role, the permission requirement
+// with the tenant resource policy, and the declared adapters as the logic
+// ports. The route already authenticated the token; this gate is the only
+// way the authored body runs.
+func writeServiceOperation(
+	source *bytes.Buffer,
+	operation Operation,
+	index int,
+) {
+	suffix := fmt.Sprint(index)
+
+	fmt.Fprintf(
+		source,
+		`
+	serviceAuthorizer%[1]s, err := access.NewServiceAuthorizer(
+		policy,
+		%[2]s,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	requirement%[1]s, err := serviceAuthorizer%[1]s.Require(%[3]s)
+	if err != nil {
+		return nil, err
+	}
+
+	resource%[1]s, err := requirement%[1]s.WithResourcePolicy(
+		candidateTenantResource(%[4]s),
+	)
+	if err != nil {
+		return nil, err
+	}
+`,
+		suffix,
+		strconv.Quote(operation.IntegrationName()),
+		strconv.Quote(operation.Permission),
+		strconv.Quote(operation.Resource),
+	)
+
+	var ports bytes.Buffer
+
+	for _, id := range operation.Ports {
+		if foreignPort(operation.Group, id) {
+			fmt.Fprintf(
+				&ports,
+				"\t\t\t%s: adapters.%sTx,\n",
+				foreignPortField(id),
+				adapterField(Port{ID: id}),
+			)
+
+			continue
+		}
+
+		fmt.Fprintf(
+			&ports,
+			"\t\t\t%s: adapters.%s,\n",
+			modelName(id),
+			adapterField(Port{ID: id}),
+		)
+	}
+
+	for _, id := range operation.Ports {
+		if foreignPort(operation.Group, id) {
+			ports.WriteString("\t\t\tTxDB: adapters.DB,\n")
+
+			break
+		}
+	}
+
+	fmt.Fprintf(
+		source,
+		`
+	runtime.Operations.%[1]s = %[2]soperations.New%[3]s(
+		resource%[4]s,
 		%[2]slogic.%[3]sPorts{%[5]s},
 	)
 `,

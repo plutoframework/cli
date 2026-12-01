@@ -44,9 +44,15 @@ func Register{{.Action}}(
 	reg.Handle(
 		paths.{{.Symbol}},
 		func(w http.ResponseWriter, r *http.Request) {
+{{- if .Service}}
+			caller, err := access.ServiceCallerFromHTTP(
+				r.Context(),
+				r.Header.Get("X-Tenant-ID"))
+{{- else}}
 			caller, err := access.CallerFromHTTP(
 				r.Context(),
 				r.Header.Get("X-Tenant-ID"))
+{{- end}}
 			if err != nil {
 				transport.OperationError(w, r, err)
 

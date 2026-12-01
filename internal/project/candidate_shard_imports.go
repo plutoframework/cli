@@ -104,6 +104,15 @@ func candidateImportCatalog(m Manifest) []candidateImport {
 			path:    "github.com/plutoframework/pluto-auth",
 			aliased: true,
 		},
+		{
+			name: "httpauth",
+			path: "github.com/plutoframework/pluto-auth/httpauth",
+		},
+		{
+			name:    "authstore",
+			path:    "github.com/plutoframework/pluto-auth/stores/postgres",
+			aliased: true,
+		},
 		{name: "cache", path: "github.com/plutoframework/pluto-core/cache"},
 		{
 			name:    "identitygate",

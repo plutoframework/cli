@@ -32,6 +32,7 @@ type operationBlueprint struct {
 	Memberships        *project.Memberships        `toml:"memberships"`
 	Lookups            []project.Lookup            `toml:"lookups"`
 	Principals         []project.Principal         `toml:"principals"`
+	Integrations       []project.Integration       `toml:"integrations"`
 	Auth               *project.AuthSection        `toml:"auth"`
 	Database           *blueprintDatabase          `toml:"database"`
 }
@@ -108,6 +109,8 @@ func readOperationBlueprint(path string) (operationBlueprint, error) {
 		blueprint.Lookups,
 	)+len(
 		blueprint.Principals,
+	)+len(
+		blueprint.Integrations,
 	) == 0 && blueprint.Authored == nil && blueprint.Memberships == nil &&
 		blueprint.Auth == nil && blueprint.Database == nil {
 		return blueprint, fmt.Errorf(
@@ -209,6 +212,13 @@ func addBlueprintCommand(options Options) *cobra.Command {
 			manifest.Principals = append(
 				append([]project.Principal(nil), manifest.Principals...),
 				blueprint.Principals...)
+			manifest.Integrations = append(
+				append([]project.Integration(nil), manifest.Integrations...),
+				blueprint.Integrations...)
+
+			if err := manifest.ApplyIntegrationGroups(); err != nil {
+				return err
+			}
 
 			if blueprint.Authored != nil {
 				if manifest.Authored != nil {

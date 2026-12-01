@@ -43,6 +43,7 @@ var frameworkMigrationKeys = map[string]string{
 	"external_accounts":   "007",
 	"credential_attempts": "008",
 	"device_grants":       "090",
+	"integration_tokens":  "091",
 }
 
 // ReservedMigrationNumber reports numbers never allocated to framework migrations.

@@ -1,0 +1,31 @@
+package scim
+
+import (
+	"context"
+
+	models "example.test/scimapp/internal/models/scim"
+	"example.test/scimapp/internal/scope"
+)
+
+// GetUser answers GET /Users/{id}; an unknown id is a SCIM 404.
+func GetUser(
+	ctx context.Context,
+	e scope.Execution,
+	p GetUserPorts,
+	in scope.WireRequest,
+) (scope.WireResponse, error) {
+	user, found, err := p.Directory.Get(
+		ctx,
+		e,
+		models.UserID{ID: in.PathValues["id"]},
+	)
+	if err != nil {
+		return scope.WireResponse{}, err
+	}
+
+	if !found {
+		return failure(404, "user not found"), nil
+	}
+
+	return respond(200, userResource(user)), nil
+}

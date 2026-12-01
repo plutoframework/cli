@@ -1,0 +1,89 @@
+package {{.Group}}
+
+import (
+	"context"
+
+	"{{.Module}}/internal/access"
+	commonDomain "{{.Module}}/internal/domain"
+	logic "{{.Module}}/internal/logic/{{.Group}}"
+{{- if not .Authored.Wire}}
+	models "{{.Module}}/internal/models/{{.Group}}"
+{{- else}}
+	"{{.Module}}/internal/scope"
+{{- end}}
+	rbac "github.com/plutoframework/pluto-rbac"
+)
+
+// {{.Action}}Integration is the integration principal whose token gates
+// {{.Authored.ID}}. A token issued under another label never runs the body.
+const {{.Action}}Integration = {{q .Authored.Service}}
+
+type {{.Action}}Boundary interface {
+	sealed{{.Action}}()
+	Execute(
+		context.Context,
+		access.ServiceCaller,
+		{{.Authored.Request}}) ({{.Authored.Returns}})
+}
+
+// {{.Action}} gates the authored body logic.{{.Action}}. The route already
+// authenticated an integration token; this gate checks that the token was
+// issued under {{.Action}}Integration, resolves the permission of the mapped
+// role in the token's tenant and applies the resource policy. The body is
+// reachable only from this operation's generated workflow.
+type {{.Action}} struct {
+	{{lowerFirst .Action}}Gate  *rbac.ResourceRequirement
+	{{lowerFirst .Action}}Ports logic.{{.Action}}Ports
+}
+
+func New{{.Action}}(
+	gate *rbac.ResourceRequirement,
+	ports logic.{{.Action}}Ports,
+) *{{.Action}} {
+	return &{{.Action}}{
+		{{lowerFirst .Action}}Gate:  gate,
+		{{lowerFirst .Action}}Ports: ports,
+	}
+}
+
+func (*{{.Action}}) sealed{{.Action}}() {}
+
+func (operation *{{.Action}}) Execute(
+	ctx context.Context,
+	caller access.ServiceCaller,
+	input {{.Authored.Request}},
+) ({{.Authored.Returns}}) {
+	var zero {{.Authored.Result}}
+
+	if ctx == nil || operation == nil ||
+		operation.{{lowerFirst .Action}}Gate == nil ||
+		caller.TokenID() == "" || caller.TenantID() == "" {
+		return zero, commonDomain.ErrUnauthenticated
+	}
+
+	// A live token of another principal is authentic but not welcome here.
+	if caller.Principal() != {{.Action}}Integration {
+		return zero, commonDomain.ErrForbidden
+	}
+
+	var output {{.Authored.Result}}
+
+	err := operation.{{lowerFirst .Action}}Gate.Within(
+		ctx,
+		caller.TokenID(),
+		rbac.Scope{TenantID: caller.TenantID()},
+		{{q .Authored.Resource}},
+		func(ctx context.Context, execution *rbac.Execution) error {
+			var err error
+
+			output, err = operation.execute(ctx, execution, caller, input)
+
+			return err
+		})
+	if err != nil {
+		return zero, err
+	}
+
+	return output, nil
+}
+
