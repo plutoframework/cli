@@ -21,22 +21,72 @@ func scimFile(t *testing.T, root, fixture, target string) {
 	writeSeam(t, root, target, string(source))
 }
 
-// scimApp generates a SCIM style user directory: a service principal
-// provisions users with an integration token, and every route uses a custom
-// wire profile. The directory is an in-memory adapter, so the generated tests
-// need no database.
-func scimApp(t *testing.T) string {
+// Pushed commits of the four candidate libraries the pinned lane resolves
+// through the module proxy. Auth carries integration tokens (pluto-auth#24
+// and the store pins); rbac carries ResourceRequirement and Execution. Raise
+// them together when the generated code needs a newer library revision.
+var scimPinnedRevisions = map[string]string{
+	"AUTH": "a6336774984bad216228751c61925a77b73cbe27",
+	"RBAC": "3163da3e1d223735ac2882ef142f3b077026e020",
+	"CORE": "2a029e2d91ca58791b1d3bc5fdafa7c9bf1d06b1",
+	"JOBS": "75661f11d328ccce17a8d5dbfaef129b5a2e3d1b",
+}
+
+// scimLibraryArgs selects the candidate libraries of the SCIM application.
+// The pinned lane (PLUTO_CLI_SCIM_PINNED=1, run by scripts/check.sh) needs no
+// sibling checkout. The local lane uses explicit sources. Without either the
+// test skips; scripts/check.sh fails when the pinned lane skipped.
+func scimLibraryArgs(t *testing.T) []string {
 	t.Helper()
+
+	args := []string{}
+
+	if os.Getenv("PLUTO_CLI_SCIM_PINNED") == "1" {
+		t.Setenv("GOFLAGS", "-mod=mod")
+
+		for _, name := range []string{"AUTH", "RBAC", "CORE", "JOBS"} {
+			args = append(
+				args,
+				"--candidate-"+strings.ToLower(name)+"-revision",
+				scimPinnedRevisions[name],
+			)
+		}
+
+		return args
+	}
 
 	if os.Getenv("PLUTO_CLI_CANDIDATE_PROFILE") != "1" {
 		t.Skip("explicit local candidate profile disabled")
 	}
 
 	for _, name := range []string{"AUTH", "RBAC", "CORE", "JOBS"} {
-		if os.Getenv("PLUTO_CLI_CANDIDATE_"+name+"_SOURCE") == "" {
+		source := os.Getenv("PLUTO_CLI_CANDIDATE_" + name + "_SOURCE")
+		if source == "" {
 			t.Fatal("missing explicit candidate source", name)
 		}
+
+		args = append(
+			args,
+			"--candidate-"+strings.ToLower(name)+"-source",
+			source,
+		)
 	}
+
+	return args
+}
+
+// scimApp generates a SCIM style user directory: a service principal
+// provisions users with an integration token, and every route uses a custom
+// wire profile. The directory is an in-memory adapter, so the generated tests
+// need no database.
+func scimApp(t *testing.T, pinned bool) string {
+	t.Helper()
+
+	if pinned != (os.Getenv("PLUTO_CLI_SCIM_PINNED") == "1") {
+		t.Skip("scim lane not selected")
+	}
+
+	libraries := scimLibraryArgs(t)
 
 	// ARCH612 fails closed without sqlc, and so does this test.
 	requireSQLC(t)
@@ -53,13 +103,7 @@ func scimApp(t *testing.T) string {
 		"--boundary-profile", "candidate",
 	}
 
-	for _, name := range []string{"AUTH", "RBAC", "CORE", "JOBS"} {
-		args = append(
-			args,
-			"--candidate-"+strings.ToLower(name)+"-source",
-			os.Getenv("PLUTO_CLI_CANDIDATE_"+name+"_SOURCE"),
-		)
-	}
+	args = append(args, libraries...)
 
 	mustInvoke(t, root, args...)
 
@@ -114,8 +158,34 @@ func scimApp(t *testing.T) string {
 	return root
 }
 
+// TestCandidateSCIMEndToEnd runs against explicit local library sources.
 func TestCandidateSCIMEndToEnd(t *testing.T) {
-	root := scimApp(t)
+	runSCIM(t, scimApp(t, false))
+}
+
+// TestCandidateSCIMPinned runs against pinned library revisions fetched
+// through the module proxy. scripts/check.sh runs it with
+// PLUTO_CLI_SCIM_PINNED=1 and fails the check if it skipped.
+func TestCandidateSCIMPinned(t *testing.T) {
+	root := scimApp(t, true)
+
+	module, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(module), "replace") ||
+		strings.Contains(string(module), "v0.0.0-candidate") {
+		t.Fatalf("pinned scim go.mod is machine-local:\n%s", module)
+	}
+
+	runSCIM(t, root)
+}
+
+// runSCIM runs the generated application's own SCIM tests and the contract
+// and negative checks against its generated sources.
+func runSCIM(t *testing.T, root string) {
+	t.Helper()
 
 	output := external(
 		t, root, "go", "test", "-race", "-json", "-count=1",

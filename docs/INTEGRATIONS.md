@@ -5,11 +5,11 @@ SCIM client or a provisioning webhook. They compose, but neither needs the
 other. The general candidate reference is [CANDIDATE.md](CANDIDATE.md); the CLI
 reference is [REFERENCE.md](REFERENCE.md).
 
-Both features need the candidate boundary profile. Integration principals also
-need `tenancy = "multi"`; a custom wire profile on a user-session route does not.
-The pinned pluto-auth revision includes integration tokens (pluto-auth#24 with the store
-pins of #25 to #27), so a generated application depends on that revision for
-the root, password and Postgres modules.
+Both features need the candidate boundary profile, and the candidate profile
+requires `tenancy = "multi"`, so neither works in a single-tenant
+application. The pinned pluto-auth revision includes integration tokens
+(pluto-auth#24 with the store pins of #25 to #27), so a generated application
+depends on that revision for the root, password and Postgres modules.
 
 ## Integration principal
 
