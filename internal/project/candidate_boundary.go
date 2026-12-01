@@ -49,6 +49,12 @@ type candidateRules struct {
 	roles              map[string]authoredRole
 	dependencies       []string
 
+	// senders maps the directory of every declared delivery's authored
+	// sender to the delivery name; messages holds the delivery names whose
+	// plain-data message package logic and adapters may import.
+	senders  map[string]string
+	messages map[string]bool
+
 	// foreignPorts maps a logic group to the other groups' ports packages
 	// its operations declare for transactional writes.
 	foreignPorts map[string]map[string]bool
@@ -629,7 +635,14 @@ func inspectCandidateBoundaries(
 		inspectAuthoredImports(file, rules, module, emit)
 
 		if group, ok := adapterDirs[file.directory]; ok {
-			inspectCandidateAdapter(file, group, module, adapterModules, emit)
+			inspectCandidateAdapter(
+				file,
+				group,
+				module,
+				adapterModules,
+				rules.messages,
+				emit,
+			)
 			inspectCandidateFile(file, rules, types, functions, emit)
 
 			continue
@@ -637,6 +650,13 @@ func inspectCandidateBoundaries(
 
 		if role, ok := rules.roles[file.directory]; ok {
 			inspectAuthoredRole(file, rules, role, module, emit)
+			inspectCandidateFile(file, rules, types, functions, emit)
+
+			continue
+		}
+
+		if name, ok := rules.senders[file.directory]; ok {
+			inspectDeliverySender(file, name, module, emit)
 			inspectCandidateFile(file, rules, types, functions, emit)
 
 			continue
@@ -663,6 +683,7 @@ func inspectCandidateBoundaries(
 	}
 
 	checkAuthoredBodies(canonical, files, add)
+	checkDeliverySenders(canonical, files, add)
 
 	return diagnostics, []string{
 		"candidate source checks compose with exact managed integrity; " +

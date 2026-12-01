@@ -1,0 +1,89 @@
+package app
+
+import (
+	"context"
+{{- if .DeliveryEnv}}
+	"errors"
+	"os"
+{{- end}}
+
+	jobs "github.com/plutoframework/pluto-jobs"
+
+{{if .DeliveryEnv -}}
+	"{{.Module}}/internal/config"
+{{end -}}
+{{- range .Deliveries}}
+	{{.Name}}delivery "{{$.Module}}/internal/delivery/{{.Name}}"
+	{{.Name}}messages "{{$.Module}}/internal/messages/{{.Name}}"
+	{{.Name}}senders "{{$.Module}}/internal/senders/{{.Name}}"
+{{- end}}
+)
+
+// bindCandidateDeliveries registers the worker handler of every declared
+// outbound delivery. Transport settings are read from the environment here and
+// nowhere else: the authored senders receive them as typed values. A missing
+// setting fails worker construction, never a delivery. No message is logged.
+func bindCandidateDeliveries(handlers map[jobs.Kind]jobs.Handler) error {
+{{- range .Deliveries}}
+
+	if err := bindCandidate{{.GoName}}Delivery(handlers); err != nil {
+		return err
+	}
+{{- end}}
+
+	return nil
+}
+{{if .DeliveryEnv}}
+// candidateDeliverySetting reads one required transport setting. The error
+// names the variable, never its value.
+func candidateDeliverySetting(delivery, key string) (string, error) {
+	value := os.Getenv(config.Prefix + key)
+	if value == "" {
+		return "", errors.New(
+			"delivery " + delivery + ": " + config.Prefix + key +
+				" is required",
+		)
+	}
+
+	return value, nil
+}
+{{end}}
+{{- range .Deliveries}}{{$name := .Name}}
+func bindCandidate{{.GoName}}Delivery(
+	handlers map[jobs.Kind]jobs.Handler,
+) error {
+{{- if .Settings}}
+	var (
+		settings {{.Name}}senders.Settings
+		err      error
+	)
+{{range .Settings}}
+	settings.{{.GoName}}, err = candidateDeliverySetting(
+		{{q $name}},
+		{{q .Env}},
+	)
+	if err != nil {
+		return err
+	}
+{{end}}
+{{- else}}
+	settings := {{.Name}}senders.Settings{}
+{{end}}
+	handler, err := {{.Name}}delivery.NewHandler(
+		func(
+			ctx context.Context,
+			attempt {{.Name}}senders.Attempt,
+			message {{.Name}}messages.Message,
+		) error {
+			return {{.Name}}senders.Send(ctx, settings, attempt, message)
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	handlers[{{.Name}}delivery.Kind] = handler
+
+	return nil
+}
+{{end}}

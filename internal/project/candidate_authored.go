@@ -18,6 +18,9 @@ const (
 	scopetestFile    = scopeDir + "/scopetest/scopetest_gen.go"
 	scopeStreamFile  = scopeDir + "/stream_gen.go"
 
+	// scopeDeliveryFile holds the Tx enqueue of every declared delivery.
+	scopeDeliveryFile = scopeDir + "/delivery_gen.go"
+
 	// tenantIndexFile is the generated enumeration of the tenant root table.
 	tenantIndexFile = "internal/storage/tenantindex/index_gen.go"
 )
@@ -314,6 +317,10 @@ func candidateAuthoredManaged(m Manifest) (map[string][]byte, error) {
 
 	if m.hasStreams() {
 		scopeFiles[scopeStreamFile] = "candidate_stream_scope.go"
+	}
+
+	if m.HasDeliveries() {
+		scopeFiles[scopeDeliveryFile] = "candidate_scope_delivery.go"
 	}
 
 	for path, name := range scopeFiles {

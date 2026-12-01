@@ -56,6 +56,7 @@ func inspectCandidateAdapter(
 	file *candidateSource,
 	group, module string,
 	declared []string,
+	messages map[string]bool,
 	emit func(id string, pos token.Pos, message, repair string),
 ) {
 	for _, spec := range file.tree.Imports {
@@ -65,6 +66,7 @@ func inspectCandidateAdapter(
 			group,
 			module,
 			declared,
+			messages,
 		) {
 			continue
 		}
@@ -195,6 +197,7 @@ func blankAssertion(declaration *ast.GenDecl) bool {
 func candidateAdapterImportAllowed(
 	path, group, module string,
 	declared []string,
+	messages map[string]bool,
 ) bool {
 	switch {
 	case path == "C" || path == "unsafe" || path == "reflect" ||
@@ -203,7 +206,12 @@ func candidateAdapterImportAllowed(
 	case path == module || strings.HasPrefix(path, module+"/"):
 		local := strings.TrimPrefix(path, module+"/")
 
+		// A declared delivery's message is plain generated data an adapter
+		// may build before it queues it with scope.Tx.Notify<Name>.
+		owner, isMessage := strings.CutPrefix(local, deliveryMessagesDir)
+
 		return local == "internal/scope" ||
+			isMessage && messages[owner] ||
 			local == CandidateQueryPackage(group) ||
 			local == "internal/rules/"+group ||
 			local == "internal/models/"+group ||

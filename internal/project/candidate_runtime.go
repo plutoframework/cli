@@ -465,6 +465,14 @@ func (r *CandidateRuntime) Worker(
 
 	writeEachTenantHandlers(&source, m)
 
+	if m.HasDeliveries() {
+		source.WriteString(`
+	if err := bindCandidateDeliveries(handlers); err != nil {
+		return nil, err
+	}
+`)
+	}
+
 	source.WriteString(
 		`
 	store, err := jobspostgres.New(r.candidateRuntimePool)

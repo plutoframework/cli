@@ -283,11 +283,11 @@ func validateEachTenantJobs(m Manifest) error {
 
 // tenantJobFile reports whether path is a generated file that legitimately
 // handles pluto-jobs deliveries and requests: the gate of a declared tenant
-// job, or the sealed scope package, whose Tx.Enqueue is bound to declared
-// job kinds. Callers also require the file to be managed, so a hand-edited
+// job or outbound delivery, or the sealed scope package, whose Tx.Enqueue and
+// Tx.Notify are bound to declared job kinds. Callers also require the file to be managed, so a hand-edited
 // copy is rejected by the integrity check instead.
 func (m Manifest) tenantJobFile(path string) bool {
-	if path == scopeFile {
+	if path == scopeFile || m.deliveryFile(path) {
 		return true
 	}
 

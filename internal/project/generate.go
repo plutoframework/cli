@@ -57,6 +57,11 @@ type templateData struct {
 	LookupBind   string
 	LookupFields []string
 
+	// Outbound delivery views; see candidate_delivery.go.
+	Delivery    deliveryView
+	Deliveries  []deliveryView
+	DeliveryEnv bool
+
 	// Auth event hook constants; see manifest_authevents.go.
 	LoginKind     string
 	OIDCLoginKind string

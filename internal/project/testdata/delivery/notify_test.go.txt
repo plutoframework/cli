@@ -1,0 +1,220 @@
+package scope
+
+import (
+	"context"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	jobspostgres "github.com/plutoframework/pluto-jobs/stores/postgres"
+
+	messages "example.test/delivapp/internal/messages/welcome"
+)
+
+// insert is one pluto_jobs row an Exec would have written.
+type insert struct {
+	id, kind    string
+	payload     []byte
+	tenant      string
+	maxAttempts int32
+}
+
+// ledger is the committed state of the fake database.
+type ledger struct{ rows []insert }
+
+// fakeTx buffers inserts until Commit and drops them on Rollback, the
+// transactional behavior the generated enqueue relies on. Any call it does
+// not model panics through the embedded nil interface, so Notify cannot reach
+// the database by another route.
+type fakeTx struct {
+	pgx.Tx
+
+	ledger  *ledger
+	pending []insert
+	failure error
+}
+
+func (f *fakeTx) Exec(
+	_ context.Context,
+	sql string,
+	arguments ...any,
+) (pgconn.CommandTag, error) {
+	if f.failure != nil {
+		return pgconn.CommandTag{}, f.failure
+	}
+
+	if !strings.Contains(sql, "INSERT INTO pluto_jobs") {
+		panic("unexpected statement: " + sql)
+	}
+
+	tenant, _ := arguments[3].(driver.Valuer)
+	value, _ := tenant.Value()
+	text, _ := value.(string)
+
+	f.pending = append(f.pending, insert{
+		id:          arguments[0].(string),
+		kind:        arguments[1].(string),
+		payload:     arguments[2].([]byte),
+		tenant:      text,
+		maxAttempts: arguments[5].(int32),
+	})
+
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
+func (f *fakeTx) Commit(context.Context) error {
+	f.ledger.rows = append(f.ledger.rows, f.pending...)
+	f.pending = nil
+
+	return nil
+}
+
+func (f *fakeTx) Rollback(context.Context) error {
+	f.pending = nil
+
+	return nil
+}
+
+func newTx(t *testing.T) (Tx, *fakeTx, *ledger) {
+	t.Helper()
+
+	// The pool is never used to connect: pgxpool opens connections lazily.
+	pool, err := pgxpool.New(
+		t.Context(),
+		"postgres://nobody@127.0.0.1:1/none",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(pool.Close)
+
+	store, err := jobspostgres.New(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	books := &ledger{}
+	raw := &fakeTx{ledger: books}
+
+	return Tx{
+		scopeTx:     raw,
+		scopeTenant: Tenant{scopeTenant: "org-a"},
+		scopeJobs:   store,
+	}, raw, books
+}
+
+func welcome() messages.Message {
+	return messages.Message{
+		Recipient: "ada@example.test",
+		Name:      "Ada",
+		SentAt:    time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+}
+
+// A queued delivery exists if and only if the business transaction commits,
+// and the caller never passes a tenant.
+func TestNotifyJoinsTheBusinessTransaction(t *testing.T) {
+	tx, raw, books := newTx(t)
+
+	if err := tx.NotifyWelcome(t.Context(), welcome()); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(raw.pending) != 1 {
+		t.Fatalf("pending = %d, want the insert in the caller's tx", len(raw.pending))
+	}
+
+	if err := raw.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(books.rows) != 0 {
+		t.Fatalf("a rolled-back transaction left %d jobs", len(books.rows))
+	}
+
+	if err := tx.NotifyWelcome(t.Context(), welcome()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := raw.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(books.rows) != 1 {
+		t.Fatalf("a committed transaction left %d jobs, want 1", len(books.rows))
+	}
+
+	row := books.rows[0]
+	if row.kind != "delivery.welcome" || row.tenant != "org-a" ||
+		row.maxAttempts != 4 || len(row.id) != 32 {
+		t.Fatalf("queued row: %+v", row)
+	}
+
+	var stored messages.Message
+	if err := json.Unmarshal(row.payload, &stored); err != nil ||
+		stored.Recipient != "ada@example.test" || stored.Name != "Ada" {
+		t.Fatalf("stored message: %+v %v", stored, err)
+	}
+}
+
+func TestNotifyRequiresAVerifiedTransaction(t *testing.T) {
+	if err := (Tx{}).NotifyWelcome(t.Context(), welcome()); !errors.Is(
+		err, ErrNoTenant) {
+		t.Fatalf("zero Tx: %v", err)
+	}
+
+	tx, _, _ := newTx(t)
+	tx.scopeTenant = Tenant{}
+
+	if err := tx.NotifyWelcome(t.Context(), welcome()); !errors.Is(
+		err, ErrNoTenant) {
+		t.Fatalf("tenantless Tx: %v", err)
+	}
+}
+
+func TestNotifyOnlyQueuesDeclaredDeliveries(t *testing.T) {
+	tx, raw, _ := newTx(t)
+
+	if err := tx.notify(t.Context(), "delivery.other", welcome()); !errors.Is(
+		err, ErrUnknownJob) {
+		t.Fatalf("undeclared delivery: %v", err)
+	}
+
+	if len(raw.pending) != 0 {
+		t.Fatal("an undeclared delivery was queued")
+	}
+}
+
+// Neither a database error nor an unencodable message may carry the message
+// into an error that a caller could log.
+func TestNotifyErrorsNeverCarryTheMessage(t *testing.T) {
+	tx, raw, _ := newTx(t)
+
+	raw.failure = errors.New(
+		"Failing row contains (ada@example.test, Ada)",
+	)
+
+	err := tx.NotifyWelcome(t.Context(), welcome())
+	if !errors.Is(err, ErrDeliveryEnqueue) ||
+		strings.Contains(err.Error(), "ada@example.test") {
+		t.Fatalf("enqueue failure leaked: %v", err)
+	}
+
+	raw.failure = nil
+
+	oversized := welcome()
+	oversized.Name = strings.Repeat("x", 70*1024)
+
+	err = tx.NotifyWelcome(t.Context(), oversized)
+	if !errors.Is(err, ErrDeliveryMessage) ||
+		strings.Contains(err.Error(), "ada@example.test") {
+		t.Fatalf("oversized message: %v", err)
+	}
+}

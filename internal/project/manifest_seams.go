@@ -143,7 +143,8 @@ const (
 
 func (m Manifest) hasSeamDeclarations() bool {
 	if len(m.Tables)+len(m.Queries)+len(m.Ports)+len(m.Models)+
-		len(m.Lookups) != 0 || len(m.Principals) != 0 || m.Auth != nil ||
+		len(m.Lookups) != 0 || len(m.Principals) != 0 ||
+		len(m.Deliveries) != 0 || m.Auth != nil ||
 		m.Authored != nil || m.Memberships != nil ||
 		len(m.Integrations) != 0 || m.Database.RuntimeRole != "" {
 		return true
@@ -250,6 +251,10 @@ func validateSeams(m Manifest) error {
 	}
 
 	if err := validateSystem(m, tables, models); err != nil {
+		return err
+	}
+
+	if err := validateDeliveries(m, models); err != nil {
 		return err
 	}
 
