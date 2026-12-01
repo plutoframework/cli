@@ -204,3 +204,42 @@ func TestCandidatePinnedMigration(t *testing.T) {
 
 	assertPinnedModule(t, root)
 }
+
+// Re-pinning moves one library of a pinned app to another pushed commit and
+// the usual verification (tidy, OpenAPI, fmt, architecture, vet) must pass.
+func TestCandidatePinnedRepin(t *testing.T) {
+	revisions := candidateRevisionArgs(t)
+
+	next := os.Getenv("PLUTO_CLI_CANDIDATE_REPIN_CORE_REVISION")
+	if next == "" {
+		t.Skip("no second core revision to re-pin to")
+	}
+
+	root := temporary(t)
+	mustInvoke(t, root, append([]string{
+		"--no-input", "init", ".",
+		"--name", "repinned",
+		"--module", "example.test/repinned",
+		"--env-prefix", "REPINNED_",
+		"--multi-tenant", "--local-credentials", "--oidc",
+		"--no-mise", "--no-fnox", "--no-docker",
+		"--boundary-profile", "candidate",
+	}, revisions...)...)
+	commitAll(t, root)
+
+	output := mustInvoke(
+		t, root,
+		"--no-input", "migrate", "--repin",
+		"--candidate-core-revision", next,
+	)
+	for _, want := range []string{
+		"pluto architecture check: ok",
+		"pluto vet: ok",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("re-pin lacks %q:\n%s", want, output)
+		}
+	}
+
+	assertPinnedModule(t, root)
+}

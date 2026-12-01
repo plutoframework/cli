@@ -94,6 +94,9 @@ type Plan struct {
 	Blocked  bool
 	Manifest project.Manifest
 	Tidy     bool
+
+	// Title replaces the default report heading of a plan without steps.
+	Title string
 }
 
 // Paths lists every changed path in lexical order.
