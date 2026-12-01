@@ -22,6 +22,7 @@ type operationBlueprint struct {
 	Effects            []project.EffectContract    `toml:"effects"`
 	Endpoints          []project.Endpoint          `toml:"endpoints"`
 	Jobs               []project.Job               `toml:"jobs"`
+	Deliveries         []project.Delivery          `toml:"deliveries"`
 	Agents             []project.Agent             `toml:"agents"`
 	Tables             []project.Table             `toml:"tables"`
 	Queries            []project.QuerySet          `toml:"queries"`
@@ -91,6 +92,8 @@ func readOperationBlueprint(path string) (operationBlueprint, error) {
 		blueprint.Endpoints,
 	)+len(
 		blueprint.Jobs,
+	)+len(
+		blueprint.Deliveries,
 	)+len(
 		blueprint.Agents,
 	)+len(
@@ -182,6 +185,9 @@ func addBlueprintCommand(options Options) *cobra.Command {
 				append([]project.Job(nil), manifest.Jobs...),
 				blueprint.Jobs...)
 
+			manifest.Deliveries = append(
+				append([]project.Delivery(nil), manifest.Deliveries...),
+				blueprint.Deliveries...)
 			manifest.Agents = append(
 				append([]project.Agent(nil), manifest.Agents...),
 				blueprint.Agents...)
@@ -282,6 +288,19 @@ func addBlueprintCommand(options Options) *cobra.Command {
 
 			for _, job := range blueprint.Jobs {
 				if err := merge(project.JobFiles(manifest, job)); err != nil {
+					return err
+				}
+			}
+
+			if len(blueprint.Deliveries) > 0 {
+				names := []string{}
+				for _, delivery := range blueprint.Deliveries {
+					names = append(names, delivery.Name)
+				}
+
+				if err := merge(
+					project.DeliverySenderStubs(manifest, names...),
+				); err != nil {
 					return err
 				}
 			}

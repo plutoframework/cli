@@ -30,6 +30,7 @@ type Manifest struct {
 	Development        Development         `toml:"development"`
 	Endpoints          []Endpoint          `toml:"endpoints,omitempty"`
 	Jobs               []Job               `toml:"jobs,omitempty"`
+	Deliveries         []Delivery          `toml:"deliveries,omitempty"`
 	Frontend           *Frontend           `toml:"frontend,omitempty"`
 	Tables             []Table             `toml:"tables,omitempty"`
 	Queries            []QuerySet          `toml:"queries,omitempty"`

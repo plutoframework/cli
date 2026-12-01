@@ -42,6 +42,13 @@ func addAuthoredRules(
 
 	rules.dependencies = nil
 	rules.foreignPorts = map[string]map[string]bool{}
+	rules.senders = map[string]string{}
+	rules.messages = map[string]bool{}
+
+	for _, delivery := range m.Deliveries {
+		rules.senders[deliverySendersDir+delivery.Name] = delivery.Name
+		rules.messages[delivery.Name] = true
+	}
 
 	for _, operation := range m.Operations {
 		for _, id := range operation.Ports {
@@ -356,16 +363,24 @@ func (r candidateRules) roleModuleImportAllowed(
 	anyRules := strings.HasPrefix(relative, rolesRulesDir) &&
 		!strings.Contains(strings.TrimPrefix(relative, rolesRulesDir), "/")
 
+	// A delivery's message is plain generated data; the write body builds it
+	// and queues it with scope.Tx.Notify<Name>.
+	message := func() bool {
+		owner, ok := strings.CutPrefix(relative, deliveryMessagesDir)
+
+		return ok && r.messages[owner]
+	}
+
 	switch role.role {
 	case roleRules:
 		return anyRules
 	case roleLogic:
 		return anyRules || own("internal/models/") ||
-			own("internal/ports/") || foreign() || relative == scopeDir ||
-			relative == "internal/domain"
+			own("internal/ports/") || foreign() || message() ||
+			relative == scopeDir || relative == "internal/domain"
 	default:
 		return own(rolesRulesDir) || own("internal/models/") ||
-			own("internal/ports/") || relative == scopeDir ||
+			own("internal/ports/") || message() || relative == scopeDir ||
 			relative == "internal/domain" ||
 			own("internal/storage/queries/")
 	}

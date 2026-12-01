@@ -1,0 +1,60 @@
+package {{.Delivery.Name}}
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	messages "{{.Module}}/internal/messages/{{.Delivery.Name}}"
+)
+
+// Managed contract of the authored {{.Delivery.Name}} sender. The sender is
+// one plain function declared in sender.go with exactly the shape asserted
+// below. Only the generated worker handler calls it, with the message decoded
+// from the job and the transport settings read from the environment.
+//
+// Canonical checks restrict this package: it may import the standard library
+// (except os and syscall), its own messages package and third-party delivery
+// clients. It cannot import application, scope, storage, database or Pluto
+// authority packages, so it cannot read data or issue authority.
+
+// Settings are the transport settings declared for this delivery, read from
+// <PREFIX>DELIVERY_{{.Delivery.Upper}}_<SETTING> by generated wiring. The sender
+// never reads the environment itself.
+type Settings struct {
+{{- range .Delivery.Settings}}
+	// {{.GoName}} is read from <PREFIX>{{.Env}}.
+	{{.GoName}} string
+{{- end}}
+}
+
+// Attempt identifies one delivery attempt. Key is identical on every attempt
+// of one message: pass it to the transport as its idempotency key. Delivery is
+// at least once, never exactly once; the transport must deduplicate by Key.
+type Attempt struct {
+	Key         string
+	Number      int
+	MaxAttempts int
+}
+
+// Last reports whether a failure of this attempt ends the delivery.
+func (a Attempt) Last() bool {
+	return a.Number >= a.MaxAttempts
+}
+
+var _ func(
+	context.Context,
+	Settings,
+	Attempt,
+	messages.Message,
+) error = Send
+
+// ErrPermanent marks a failure that retrying cannot fix, for example a
+// rejected address. Return Permanent(err) to stop without spending the rest of
+// the attempt budget.
+var ErrPermanent = errors.New("delivery: permanent failure")
+
+// Permanent wraps err as a failure that is not retried.
+func Permanent(err error) error {
+	return fmt.Errorf("%w: %w", ErrPermanent, err)
+}

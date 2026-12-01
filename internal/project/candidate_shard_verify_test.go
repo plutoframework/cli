@@ -242,6 +242,7 @@ func TestRenderedFactoryTypeChecks(t *testing.T) {
 		"system":      systemFixture(t),
 		"large":       largeFactoryFixture(t, 22),
 		"jobs":        manifestContractFixture(t),
+		"delivery":    deliveryFixture(t),
 	}
 
 	for name, m := range fixtures {

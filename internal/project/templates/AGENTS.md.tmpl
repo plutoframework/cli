@@ -81,6 +81,28 @@ Authored seams (candidate): declare, then write only authored role files.
   `<PREFIX>JOB_<GROUP>_<ACTION>_CREDENTIAL` for the worker.
 - `scope.Tx.Enqueue(ctx, kind, payload)` inserts a declared `[[jobs]]` kind in
   the open transaction; tenant and attempts come from the declaration.
+- Outbound messages (email, SMS): declare `[[deliveries]]` with `name`,
+  `message` (a `[[models]]` id), a finite `max_attempts` (1..100) and optional
+  `settings`. A write body queues it in its open transaction with
+  `tx.Notify<Name>(ctx, messages.Message{...})`: the tenant is the
+  transaction's, never an argument, and a rolled-back write leaves no job.
+  The sender is `internal/senders/<name>/sender.go`, `func Send(ctx, settings,
+  attempt, message) error`, created once and yours. It may import `net/smtp`,
+  an HTTP client or a provider SDK, and nothing else: not models, ports, logic,
+  rules, adapters, scope, storage, a database client, `os` or any Pluto module
+  (ARCH614). Rules, logic and adapters still cannot import `net` or `os`
+  (ARCH610). Settings arrive in `settings` from
+  `<PREFIX>DELIVERY_<NAME>_<SETTING>`, read by generated worker wiring; never
+  read the environment in the sender. Delivery is at least once, never exactly
+  once: failures retry up to `max_attempts`, and `attempt.Key` is the same on
+  every attempt, so pass it to the provider as its idempotency key. Return
+  `senders.Permanent(err)` to stop retrying. Never log a message or a
+  transport error. Messages are stored in plaintext in `pluto_jobs` until
+  pruned in this phase: put no password, code or token in one (sealing secret
+  fields is deferred), and prune finished `delivery.*` rows to your retention
+  policy. Tests: assert queued messages with `scopetest.Queued[M](ctx, pool,
+  "<name>")` and drive `delivery/<name>.NewHandler(recorder)` through a
+  `jobs.Worker` with an in-memory store for retries.
 - Authentication events: `[auth.events] operation = "<group>.<Action>"` names
   an authored write (input model exactly `event:string`, no response, no
   endpoint/job/agent; every `[[roles]]` must hold its permission). Generated

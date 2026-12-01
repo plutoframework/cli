@@ -38,6 +38,9 @@ import (
 	jobspostgres "github.com/plutoframework/pluto-jobs/stores/postgres"
 	commonDomain "{{.Module}}/internal/domain"
 	identitygate "github.com/plutoframework/pluto-rbac/identity"
+{{- range .Manifest.DeliveryViews}}
+	{{.Name}}messages "{{$.Module}}/internal/messages/{{.Name}}"
+{{- end}}
 {{- if .HasMachine}}
 
 	machineauth "{{.Module}}/internal/ports/machineauth"
@@ -336,6 +339,75 @@ func (t Tx) Enqueue(ctx context.Context, kind string, payload []byte) error {
 
 	return t.scopeJobs.EnqueueTx(ctx, t.scopeTx, request)
 }
+
+{{- if .Manifest.HasDeliveries}}
+
+// ErrDeliveryMessage rejects a message that cannot be queued: it does not
+// encode or exceeds the job payload limit. It never carries the message.
+var ErrDeliveryMessage = errors.New("scope: delivery message is invalid")
+
+// ErrDeliveryEnqueue reports that the delivery job could not be inserted. The
+// database error is dropped on purpose: its detail can echo the message.
+var ErrDeliveryEnqueue = errors.New("scope: delivery could not be queued")
+
+// deliveryAttempts maps every declared delivery kind to its declared, finite
+// send budget. Authored code can neither add a delivery nor choose a budget.
+var deliveryAttempts = map[string]int{
+{{- range .Manifest.DeliveryViews}}
+	{{q .Kind}}: {{.MaxAttempts}},
+{{- end}}
+}
+{{range .Manifest.DeliveryViews}}
+// Notify{{.GoName}} queues one {{.Name}} message in this transaction, so the
+// delivery exists if and only if the business change commits; a rolled-back
+// transaction leaves no job. The delivery's tenant is this transaction's
+// verified tenant, never an argument, and its attempt budget is the declared
+// one. Delivery is at least once with the same idempotency key on every
+// attempt, never exactly once. The message is stored in plaintext until the
+// job is pruned: do not put secrets in it. Nothing here logs the message.
+func (t Tx) Notify{{.GoName}}(
+	ctx context.Context,
+	message {{.Name}}messages.Message,
+) error {
+	return t.notify(ctx, {{q .Kind}}, message)
+}
+{{end}}
+func (t Tx) notify(ctx context.Context, kind string, message any) error {
+	attempts, declared := deliveryAttempts[kind]
+	if !declared {
+		return ErrUnknownJob
+	}
+
+	if t.scopeTx == nil || t.scopeJobs == nil ||
+		t.scopeTenant.scopeTenant == "" {
+		return ErrNoTenant
+	}
+
+	tenant := t.scopeTenant.scopeTenant
+
+	request, err := jobs.NewRequest(
+		jobs.Kind(kind),
+		message,
+		jobs.Options{
+			TenantID:    &tenant,
+			AvailableAt: time.Now().UTC(),
+			MaxAttempts: attempts,
+		})
+	if err != nil {
+		return ErrDeliveryMessage
+	}
+
+	if err := t.scopeJobs.EnqueueTx(ctx, t.scopeTx, request); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		return ErrDeliveryEnqueue
+	}
+
+	return nil
+}
+{{- end}}
 
 // Bind is a capability: only generated workflow files and the scope test
 // harness may call it. It attaches a callback-scoped execution and its gate.

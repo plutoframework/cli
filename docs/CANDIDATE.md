@@ -954,6 +954,43 @@ How it runs (all generated):
 Delivered rows stay in `pluto_jobs` (pluto-jobs has no retention); plan pruning
 for high-frequency schedules across many tenants.
 
+## Outbound deliveries
+
+Authored rules, logic and adapters cannot import network packages (ARCH610)
+and the credential seam cannot read application data (ARCH609), so a declared
+delivery is the seam: a write body queues a typed message in its own
+transaction and a capability-less sender transmits it. Phase 1 only; sealing
+secret message fields at rest is deferred to a follow-up issue linked from
+[plutoframework/cli#43](https://github.com/plutoframework/cli/issues/43).
+
+```toml
+[[deliveries]]
+name = "welcome"                  # lowercase identifier
+message = "accounts.Welcome"      # a declared [[models]] id
+max_attempts = 5                  # finite budget, 1..100, required
+settings = ["smtp_addr", "from"]  # transport settings, optional
+```
+
+- Queue: `tx.NotifyWelcome(ctx, welcome.Message{...})` inserts a job under the
+  transaction's verified tenant and the declared budget, like `Tx.Enqueue`.
+  There is no tenant argument and a rolled-back transaction leaves no job.
+- Sender role boundary (ARCH614): `internal/senders/<name>/sender.go`, created
+  once, is `Send(ctx, Settings, Attempt, messages.Message) error`. It may
+  import the standard library (`net/smtp`), its own messages package and
+  third-party clients; not application models, ports, logic, rules, adapters,
+  scope, storage, a database client, `os` or any Pluto module. ARCH610 is
+  unchanged. Generated wiring reads `<PREFIX>DELIVERY_<NAME>_<SETTING>`.
+- At least once, never exactly once: a failed send retries to `max_attempts`
+  and stops; `attempt.Key` (the job id) is identical on every attempt, so pass
+  it to the provider as its idempotency key. `Permanent(err)` stops early.
+  Generated code never logs a message field or a database error.
+- Plaintext at rest: the message is stored as JSON in `pluto_jobs.payload`; put
+  no password, code or token in it. Retention: pluto-jobs keeps finished rows,
+  so prune `delivery.*` rows to your retention policy; backups hold them too.
+- Testing: assert queued messages with `scopetest.Queued[M](ctx, pool, name)`;
+  `delivery/<name>.NewHandler(recorder)` runs through a `jobs.Worker` with an
+  in-memory store to assert retries stop at the budget with one key.
+
 ## Device authorization and scoped delegated tokens
 
 Moved to [DEVICE-AUTH.md](DEVICE-AUTH.md).

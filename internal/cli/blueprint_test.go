@@ -129,3 +129,46 @@ operation = "sales.Approve"
 		t.Fatal("entry reference lost its independent operation")
 	}
 }
+
+func TestReadOperationBlueprintAcceptsDeliveries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "blueprint.toml")
+
+	const source = `[[models]]
+id = "audit.Welcome"
+fields = ["recipient:string"]
+
+[[deliveries]]
+name = "welcome"
+message = "audit.Welcome"
+max_attempts = 3
+settings = ["smtp_addr"]
+`
+
+	if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	blueprint, err := readOperationBlueprint(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(blueprint.Deliveries) != 1 ||
+		blueprint.Deliveries[0].Name != "welcome" ||
+		blueprint.Deliveries[0].MaxAttempts != 3 ||
+		blueprint.Deliveries[0].Settings[0] != "smtp_addr" {
+		t.Fatalf("blueprint lost the delivery: %+v", blueprint.Deliveries)
+	}
+
+	// A blueprint that declares only a delivery still declares contracts.
+	only := filepath.Join(t.TempDir(), "only.toml")
+	if err := os.WriteFile(only, []byte(
+		"[[deliveries]]\nname = \"welcome\"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := readOperationBlueprint(only); err != nil {
+		t.Fatalf("delivery-only blueprint rejected: %v", err)
+	}
+}

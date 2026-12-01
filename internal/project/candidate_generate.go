@@ -117,6 +117,15 @@ func candidateManaged(m Manifest) (map[string][]byte, error) {
 		files[path] = source
 	}
 
+	delivery, err := candidateDeliveryManaged(m)
+	if err != nil {
+		return nil, err
+	}
+
+	for path, source := range delivery {
+		files[path] = source
+	}
+
 	system, err := candidateSystemManaged(m)
 	if err != nil {
 		return nil, err

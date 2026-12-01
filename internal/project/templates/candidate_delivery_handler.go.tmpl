@@ -1,0 +1,69 @@
+package {{.Delivery.Name}}
+
+import (
+	"context"
+	"errors"
+
+	jobs "github.com/plutoframework/pluto-jobs"
+
+	messages "{{.Module}}/internal/messages/{{.Delivery.Name}}"
+	senders "{{.Module}}/internal/senders/{{.Delivery.Name}}"
+)
+
+// Kind is the pluto-jobs kind of the {{.Delivery.Name}} delivery.
+const Kind jobs.Kind = {{q .Delivery.Kind}}
+
+// MaxAttempts is the declared, finite delivery budget. A stored job with any
+// other budget is rejected.
+const MaxAttempts = {{.Delivery.MaxAttempts}}
+
+// Send transmits one decoded message. The generated wiring binds the authored
+// sender and its environment settings; a test binds a recorder.
+type Send func(context.Context, senders.Attempt, messages.Message) error
+
+// NewHandler decodes the typed message of a delivery job strictly and calls
+// send. The job id is the idempotency key: it is stable across every attempt.
+// A failed send is retried by the worker until MaxAttempts, then stops. This
+// handler never logs the message or the sender's error text.
+func NewHandler(send Send) (jobs.Handler, error) {
+	if send == nil {
+		return nil, jobs.ErrInvalid
+	}
+
+	definition, err := jobs.NewDefinition[messages.Message](
+		Kind,
+		func(messages.Message) error { return nil },
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	bound, err := definition.Bind(
+		func(
+			ctx context.Context,
+			delivery jobs.Delivery,
+			message messages.Message,
+		) error {
+			err := send(ctx, senders.Attempt{
+				Key:         delivery.ID,
+				Number:      delivery.Attempt,
+				MaxAttempts: delivery.MaxAttempts,
+			}, message)
+			if errors.Is(err, senders.ErrPermanent) {
+				return jobs.Permanent(err)
+			}
+
+			return err
+		})
+	if err != nil {
+		return nil, err
+	}
+
+	return func(ctx context.Context, job jobs.Job) error {
+		if ctx == nil || job.Kind != Kind || job.MaxAttempts != MaxAttempts {
+			return jobs.Permanent(jobs.ErrInvalid)
+		}
+
+		return bound(ctx, job)
+	}, nil
+}
