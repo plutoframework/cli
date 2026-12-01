@@ -194,6 +194,18 @@ func TestIntegrationManifestRejections(t *testing.T) {
 		{"default envelope with path segment", func(m *Manifest) {
 			m.Endpoints[len(m.Endpoints)-1].Path = "/scim/v2/Stats/{id}"
 		}, "custom"},
+		{"integration operation run by a job", func(m *Manifest) {
+			m.Jobs = append(m.Jobs, Job{
+				Operation: stats(m).ID(), Group: "scim", Action: "Stats",
+				Kind: "scim.stats",
+			})
+		}, "cannot be run by job"},
+		{"integration operation offered to an agent", func(m *Manifest) {
+			m.Agents = append(m.Agents, Agent{
+				Operation: stats(m).ID(), Group: "scim", Action: "Stats",
+				Permission: "scim.users.read", Provider: "mock",
+			})
+		}, "cannot be offered to agent"},
 		{"wire with models", func(m *Manifest) {
 			list(m).Response = ResponseObject
 			list(m).Output = "scim.Stats"

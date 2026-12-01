@@ -438,6 +438,40 @@ func validateIntegrationEndpoints(m Manifest) error {
 				operation.ID(),
 			)
 		}
+
+		if err := operation.rejectBackgroundUse(m); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// rejectBackgroundUse keeps an integration operation off jobs and agent
+// tools: its generated gate takes a service caller, which neither supplies.
+func (o Operation) rejectBackgroundUse(m Manifest) error {
+	for _, job := range m.Jobs {
+		if job.Operation == o.ID() {
+			return fmt.Errorf(
+				"operation %s: an integration operation cannot be run by "+
+					"job %s.%s",
+				o.ID(),
+				job.Group,
+				job.Action,
+			)
+		}
+	}
+
+	for _, agent := range m.Agents {
+		if agent.Operation == o.ID() {
+			return fmt.Errorf(
+				"operation %s: an integration operation cannot be offered "+
+					"to agent %s.%s",
+				o.ID(),
+				agent.Group,
+				agent.Action,
+			)
+		}
 	}
 
 	return nil

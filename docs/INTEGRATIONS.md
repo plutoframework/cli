@@ -5,8 +5,9 @@ SCIM client or a provisioning webhook. They compose, but neither needs the
 other. The general candidate reference is [CANDIDATE.md](CANDIDATE.md); the CLI
 reference is [REFERENCE.md](REFERENCE.md).
 
-Both features need the candidate boundary profile and multi tenancy. The pinned
-pluto-auth revision includes integration tokens (pluto-auth#24 with the store
+Both features need the candidate boundary profile. Integration principals also
+need `tenancy = "multi"`; a custom wire profile on a user-session route does not.
+The pinned pluto-auth revision includes integration tokens (pluto-auth#24 with the store
 pins of #25 to #27), so a generated application depends on that revision for
 the root, password and Postgres modules.
 
@@ -87,6 +88,10 @@ authenticated is not cancelled. The generated migration
 `db/migrations/091_integration_tokens.sql` (framework key `integration_tokens`,
 copied from pluto-auth migration 006) creates `pluto_auth_integration_tokens`;
 it holds digests only and is applied explicitly like every other migration. The
+default number 091 is fixed. An app that already holds a 091 migration (device
+grants at 090 plus any later framework migration) shares the number, and
+migration validation reports the clash. Set another number with
+`[migrations.framework] integration_tokens = "NNN"` and rename the file. The
 runtime role migration grants it when `[database] runtime_role` is declared.
 
 The OpenAPI document marks these routes with the `integrationToken` bearer
