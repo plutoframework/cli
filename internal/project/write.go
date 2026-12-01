@@ -96,10 +96,14 @@ func Apply(
 	sort.Strings(names)
 
 	for _, name := range names {
-		if strings.Count(string(files[name]), "\n") > 1000 {
+		if err := checkCandidateShard(name, files[name]); err != nil {
+			return nil, err
+		}
+
+		if name != "pluto.toml" &&
+			strings.Count(string(files[name]), "\n") > 1000 {
 			return nil, fmt.Errorf(
-				"generated file %s exceeds 1000-line ceiling; split this "+
-					"group before adding endpoints",
+				"generated file %s exceeds the 1000-line ceiling",
 				name,
 			)
 		}
@@ -127,6 +131,19 @@ func Apply(
 			backups[name] = data
 		} else if !os.IsNotExist(err) {
 			return nil, err
+		}
+	}
+
+	legacy := ""
+
+	if _, rendered := files[candidateRuntimeFile]; rendered {
+		path, found, err := legacyFactoryPath(root, lock)
+		if err != nil {
+			return nil, err
+		}
+
+		if found {
+			legacy = path
 		}
 	}
 
@@ -163,6 +180,12 @@ func Apply(
 		}
 
 		written = append(written, name)
+	}
+
+	if legacy != "" {
+		if err := os.Remove(legacy); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := recordLock(root, files); err != nil {

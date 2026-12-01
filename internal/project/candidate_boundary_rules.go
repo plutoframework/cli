@@ -15,11 +15,10 @@ func candidateSourceRules(
 	}
 	rules.globalPrivate = map[string]map[string]bool{}
 	rules.transportNamespace = module + "/internal/transport."
-	factory := "internal/app/candidate_operations_gen.go"
+	factories := candidateFactoryPaths(declaration.Operations)
 
 	caller := "internal/access/caller_gen.go"
-	for _, path := range []string{
-		factory,
+	for _, path := range append(factories, []string{
 		caller,
 		"internal/app/routes_gen.go",
 		"internal/app/worker_runtime_gen.go",
@@ -31,7 +30,7 @@ func candidateSourceRules(
 		"internal/storage/postgres/db/schema.sql.go",
 		"internal/transport/sessions.go",
 		"internal/transport/credentials.go",
-	} {
+	}...) {
 		rules.managed[path] = true
 	}
 
@@ -86,12 +85,16 @@ func candidateSourceRules(
 		domainNamespace := module + "/internal/domain/" + resource.Group
 		storageNamespace := module + "/internal/storage/" + resource.Group
 		capability(domainNamespace, "Rehydrate"+resource.Name, data, reads)
-		capability(domainNamespace, "New"+resource.Name+"Machine", factory)
-		capability(storageNamespace, "New"+resource.Name+"Data", factory)
+		capability(
+			domainNamespace,
+			"New"+resource.Name+"Machine",
+			factories...,
+		)
+		capability(storageNamespace, "New"+resource.Name+"Data", factories...)
 		capability(
 			storageNamespace,
 			"New"+resource.Name+"ResourcePolicy",
-			factory,
+			factories...,
 		)
 
 		for _, name := range []string{
@@ -206,11 +209,11 @@ func candidateSourceRules(
 		rules.managed[gate] = true
 		rules.managed[workflow] = true
 		namespace := module + "/internal/operations/" + operation.Group
-		capability(namespace, "New"+operation.Action, factory)
+		capability(namespace, "New"+operation.Action, factories...)
 		capability(
 			namespace,
 			"New"+operation.Action+"WithDependencies",
-			factory,
+			factories...,
 		)
 
 		rules.protectedTypes[namespace+"."+operation.Action] = true
@@ -313,12 +316,16 @@ func candidateSourceRules(
 			capability(
 				module+"/internal/infrastructure/"+resource.Group,
 				"New"+parts[1]+"Delivery",
-				factory,
+				factories...,
 			)
 		}
 	}
 
-	capability(module+"/internal/storage/identity", "NewMemberships", factory)
+	capability(
+		module+"/internal/storage/identity",
+		"NewMemberships",
+		factories...,
+	)
 
 	for _, field := range []string{
 		"candidateRuntimeManager",
@@ -326,7 +333,9 @@ func candidateSourceRules(
 		"candidateRuntimePool",
 		"candidateRuntimeWorkers",
 	} {
-		reserveGlobal(field, factory)
+		for _, factory := range factories {
+			reserveGlobal(field, factory)
+		}
 	}
 
 	for _, field := range []string{
@@ -347,14 +356,20 @@ func candidateSourceRules(
 	rules.protectedTypes["github.com/plutoframework/"+
 		"pluto-rbac.Execution"] = true
 
-	capability(module+"/internal/transport", "BoundaryManager", factory)
-	capability("github.com/plutoframework/pluto-rbac/identity", "New", factory)
+	capability(module+"/internal/transport", "BoundaryManager", factories...)
+	capability(
+		"github.com/plutoframework/pluto-rbac/identity",
+		"New",
+		factories...,
+	)
 	capability(
 		"github.com/plutoframework/pluto-auth",
 		"New",
-		factory,
-		"internal/transport/sessions.go",
-		"internal/transport/credentials.go",
+		append(
+			append([]string{}, factories...),
+			"internal/transport/sessions.go",
+			"internal/transport/credentials.go",
+		)...,
 	)
 
 	return rules

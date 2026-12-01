@@ -260,8 +260,11 @@ func Contracts(root string, m Manifest) error {
 			}
 
 			// The generated contract grows with the endpoint count and is
-			// regenerated, never edited, so it has no line ceiling.
-			if relative == filepath.Join("openapi", "openapi.json") {
+			// regenerated, never edited, so it has no line ceiling. The
+			// manifest declares every contract of the application in one
+			// file, so it has none either.
+			if relative == filepath.Join("openapi", "openapi.json") ||
+				relative == "pluto.toml" {
 				return nil
 			}
 
