@@ -18,13 +18,8 @@ import (
 // tenant binding, the permission and the resource policy. A rejection there
 // never reaches authored code and keeps the default error envelope.
 
-const (
-	// WireCustom hands status, Content-Type and body to authored code.
-	WireCustom = "custom"
-
-	// maxWireHeaders bounds the extra headers a custom response may set.
-	maxWireHeaders = 8
-)
+// WireCustom hands status, Content-Type and body to authored code.
+const WireCustom = "custom"
 
 // isWire reports an operation whose HTTP response is authored.
 func (o Operation) isWire() bool {

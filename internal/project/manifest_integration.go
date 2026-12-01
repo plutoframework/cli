@@ -22,10 +22,11 @@ import (
 // mapped role's permissions, checked by the same RBAC gate as any request.
 
 const (
+
+	// integrationAuthPrefix marks an operation authenticated only by an
+	// integration token: no user session, no membership lookup.
 	integrationAuthPrefix = "integration:"
 
-	// ScopeIntegration is the endpoint scope of an integration-token route:
-	// no user session, no membership, no user permission lookup.
 	maxIntegrations = 16
 )
 
@@ -289,8 +290,9 @@ func (o Operation) validateIntegrationOperation(
 
 	if o.Permission == "" {
 		return fmt.Errorf(
-			"an integration operation requires a permission granted by " +
-				"role " + integration.Role,
+			"an integration operation requires a permission granted by "+
+				"role %s",
+			integration.Role,
 		)
 	}
 
@@ -352,6 +354,14 @@ func (o Operation) validateIntegrationShape() error {
 		)
 	}
 
+	if o.Write && o.Idempotency != "exempt" {
+		return fmt.Errorf(
+			"an integration write uses idempotency = \"exempt\" with a " +
+				"replay_reason: the generated replay claim is bound to a " +
+				"user session",
+		)
+	}
+
 	if o.Write && (o.Input == "" || len(o.Query) != 0) ||
 		!o.Write && o.Input != "" {
 		return fmt.Errorf(
@@ -398,6 +408,14 @@ func validateIntegrationEndpoints(m Manifest) error {
 
 			if operation.isWire() {
 				continue
+			}
+
+			if len(pathSegments(endpoint.Path)) != 0 {
+				return fmt.Errorf(
+					"operation %s: {segments} in the path need "+
+						"wire = \"custom\"",
+					operation.ID(),
+				)
 			}
 
 			method := "GET"

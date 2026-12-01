@@ -1,0 +1,73 @@
+package scim
+
+import (
+	"context"
+	"encoding/json"
+
+	models "example.test/scimapp/internal/models/scim"
+	"example.test/scimapp/internal/scope"
+)
+
+// PatchUser answers PATCH /Users/{id}. It applies replace operations on
+// displayName and active; anything else is a SCIM 400.
+func PatchUser(
+	ctx context.Context,
+	e scope.Execution,
+	p PatchUserPorts,
+	in scope.WireRequest,
+) (scope.WireResponse, error) {
+	var body struct {
+		Operations []struct {
+			Op    string          `json:"op"`
+			Path  string          `json:"path"`
+			Value json.RawMessage `json:"value"`
+		} `json:"Operations"`
+	}
+
+	if err := json.Unmarshal(in.Body, &body); err != nil ||
+		len(body.Operations) == 0 {
+		return failure(400, "invalid patch"), nil
+	}
+
+	patch := models.UserPatch{ID: in.PathValues["id"]}
+
+	for _, operation := range body.Operations {
+		if operation.Op != "replace" && operation.Op != "Replace" {
+			return failure(400, "only replace is supported"), nil
+		}
+
+		switch operation.Path {
+		case "displayName":
+			if err := json.Unmarshal(
+				operation.Value,
+				&patch.DisplayName,
+			); err != nil {
+				return failure(400, "invalid displayName"), nil
+			}
+
+			patch.SetDisplayName = true
+		case "active":
+			if err := json.Unmarshal(
+				operation.Value,
+				&patch.Active,
+			); err != nil {
+				return failure(400, "invalid active"), nil
+			}
+
+			patch.SetActive = true
+		default:
+			return failure(400, "unsupported path"), nil
+		}
+	}
+
+	user, found, err := p.Directory.Patch(ctx, e, patch)
+	if err != nil {
+		return scope.WireResponse{}, err
+	}
+
+	if !found {
+		return failure(404, "user not found"), nil
+	}
+
+	return respond(200, userResource(user)), nil
+}

@@ -23,6 +23,17 @@ type Endpoint struct {
 	// carries no user session and no user permission.
 	Machine string
 {{- end}}
+{{- if .HasIntegration}}
+
+	// Service names the integration principal of an integration-token
+	// endpoint: it carries no user session, only a tenant-scoped token.
+	Service string
+{{- end}}
+{{- if .HasWire}}
+
+	// Wire is "custom" when authored code writes the whole response.
+	Wire string
+{{- end}}
 	Permission    rbac.PermissionID
 	Feature       string
 	Request       any

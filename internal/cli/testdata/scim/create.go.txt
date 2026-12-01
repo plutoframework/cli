@@ -1,0 +1,47 @@
+package scim
+
+import (
+	"context"
+	"encoding/json"
+
+	models "example.test/scimapp/internal/models/scim"
+	rules "example.test/scimapp/internal/rules/scim"
+	"example.test/scimapp/internal/scope"
+)
+
+// CreateUser answers POST /Users with 201 and the created resource, 409 for a
+// taken userName and a SCIM 400 for a body it cannot use.
+func CreateUser(
+	ctx context.Context,
+	e scope.Execution,
+	p CreateUserPorts,
+	in scope.WireRequest,
+) (scope.WireResponse, error) {
+	var body struct {
+		UserName    string `json:"userName"`
+		DisplayName string `json:"displayName"`
+		Active      *bool  `json:"active"`
+	}
+
+	if err := json.Unmarshal(in.Body, &body); err != nil ||
+		!rules.ValidUserName(body.UserName) {
+		return failure(400, "invalid user"), nil
+	}
+
+	active := body.Active == nil || *body.Active
+
+	user, created, err := p.Directory.Create(ctx, e, models.NewUser{
+		UserName:    body.UserName,
+		DisplayName: body.DisplayName,
+		Active:      active,
+	})
+	if err != nil {
+		return scope.WireResponse{}, err
+	}
+
+	if !created {
+		return failure(409, "userName is taken"), nil
+	}
+
+	return respond(201, userResource(user)), nil
+}

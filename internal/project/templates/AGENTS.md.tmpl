@@ -96,6 +96,24 @@ Authored seams (candidate): declare, then write only authored role files.
   `feature_client_visible = true`). Entries inherit it; the flag is default-off,
   checked by the generated route gate before the handler and gate run (403
   `feature_disabled`), and never grants authorization. Not on `[[endpoints]]`.
+{{- if .HasIntegration}}
+- Integration tokens (SCIM clients, provisioning webhooks): `[[integrations]]`
+  maps a tenant-scoped service principal to one declared role. Mark routes with
+  `groups = [...]` on the integration or `auth = "integration:<name>"` on an
+  operation. Only a live token of that principal and the tenant it was issued
+  for runs the route; cookies and user bearer tokens are rejected. Authority is
+  exactly the mapped role. The body gets a scope.Execution whose subject is the
+  token id; never accept a tenant or actor from the request. Issue and revoke
+  tokens from operator code with `runtime.Integrations()`; the token table is
+  migration `091_integration_tokens.sql`.
+{{- end}}
+{{- if .HasWire}}
+- Custom wire profile: `wire = "custom"` hands the whole HTTP response to the
+  body, `func(ctx, scope.Execution, Ports, scope.WireRequest)
+  (scope.WireResponse, error)`. Status, Content-Type and bytes are written as
+  returned, with no envelope; author protocol errors as responses. Gates still
+  run before the body, so it never sees an unauthorized request.
+{{- end}}
 {{- if .HasMachine}}
 - Machine identity (gateways, agents): `[[principals]]` kind = "machine" binds a
   table; `scope = "enroll"` is the generated public enrollment (single-use

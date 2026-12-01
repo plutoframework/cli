@@ -73,6 +73,7 @@ func addAuthoredRules(
 	bindOwners := []string{scopetestFile}
 	provisionOwners := []string{}
 	machineOwners := []string{}
+	serviceOwners := []string{}
 
 	for _, operation := range m.Operations {
 		if operation.Body != BodyAuthored {
@@ -90,6 +91,8 @@ func addAuthoredRules(
 			provisionOwners = append(provisionOwners, workflow)
 		} else if operation.isMachine() {
 			machineOwners = append(machineOwners, workflow)
+		} else if operation.isIntegration() {
+			serviceOwners = append(serviceOwners, workflow)
 		} else {
 			bindOwners = append(bindOwners, workflow)
 		}
@@ -140,6 +143,18 @@ func addAuthoredRules(
 
 	if len(machineOwners) > 0 {
 		rules.addCapability(scopeNamespace, "BindMachine", machineOwners...)
+	}
+
+	if len(serviceOwners) > 0 {
+		rules.addCapability(scopeNamespace, "BindService", serviceOwners...)
+	}
+
+	if m.HasIntegration() {
+		rules.managed[serviceAccessFile] = true
+	}
+
+	if m.hasWire() {
+		rules.managed[wireTransportFile] = true
 	}
 
 	if m.HasMachine() {
@@ -194,6 +209,7 @@ func addAuthoredRules(
 		"scopeProvision",
 		"scopeSubject",
 		"scopeMachine",
+		"scopeService",
 		"scopeActor",
 		"scopeActorKind",
 		"scopeActorClient",

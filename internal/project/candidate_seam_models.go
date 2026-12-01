@@ -61,6 +61,10 @@ type SeamOperation struct {
 	Collection bool
 	Endpoint   bool
 
+	// Service marks an integration-token route: the caller is the verified
+	// service identity, not a user session.
+	Service bool
+
 	// WriteBody marks an authored write exposed over HTTP: the request is
 	// the declared input model decoded from a strict JSON body, and
 	// Idempotent adds the generated Idempotency-Key claim.
@@ -277,6 +281,7 @@ func seamOperation(m Manifest, o Operation) (SeamOperation, error) {
 		Symbol:     strings.ToUpper(o.Group[:1]) + o.Group[1:] + o.Action,
 		Response:   o.Response,
 		Collection: o.Collection,
+		Service:    o.isIntegration(),
 	}
 
 	for _, endpoint := range m.Endpoints {
@@ -385,13 +390,11 @@ func candidateSeamModels(m Manifest) (map[string][]byte, error) {
 	order := []string{}
 
 	for _, operation := range m.Operations {
-		if !operation.usesSeamWire() {
-			continue
-		}
 
-		spec, err := seamOperation(m, operation)
-		if err != nil {
-			return nil, err
+		// A custom wire has no request or response model, but its group's
+		// declared models still back the ports its body uses.
+		if !operation.usesSeamWire() && !operation.isWire() {
+			continue
 		}
 
 		group, ok := groups[operation.Group]
@@ -404,6 +407,15 @@ func candidateSeamModels(m Manifest) (map[string][]byte, error) {
 			group = &seamGroup{Group: operation.Group, Models: models}
 			groups[operation.Group] = group
 			order = append(order, operation.Group)
+		}
+
+		if operation.isWire() {
+			continue
+		}
+
+		spec, err := seamOperation(m, operation)
+		if err != nil {
+			return nil, err
 		}
 
 		if spec.Endpoint {
@@ -477,7 +489,7 @@ func seamHandler(m Manifest, operation Operation) ([]byte, error) {
 // decodes a JSON body into the declared input model.
 func (o Operation) isAuthoredWriteBody() bool {
 	return o.isAuthored() && o.Write && o.Scope == "" && !o.isMachine() &&
-		!o.isStream()
+		!o.isStream() && !o.isWire()
 }
 
 // seamPathQuery renders the paths.Endpoint Query and Params fields of an

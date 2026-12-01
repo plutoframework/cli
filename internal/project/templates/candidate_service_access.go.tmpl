@@ -1,0 +1,94 @@
+package access
+
+import (
+	"context"
+
+	auth "github.com/plutoframework/pluto-auth"
+	"github.com/plutoframework/pluto-auth/httpauth"
+	rbac "github.com/plutoframework/pluto-rbac"
+	"{{.Module}}/internal/domain"
+)
+
+// serviceRoles maps each declared integration principal to the one service
+// role it is granted. A token issued under another principal label never
+// resolves a role. The mapping lives only in pluto.toml.
+var serviceRoles = map[string]rbac.RoleID{
+{{- range .Manifest.Integrations}}
+	{{q .Name}}: {{q .Role}},
+{{- end}}
+}
+
+// ServiceCaller is the verified identity of an integration-token request. It
+// proves a live token and the tenant it was issued for; it grants no
+// permission by itself. The zero value cannot authorize.
+type ServiceCaller struct {
+	serviceIdentity auth.ServiceIdentity
+}
+
+// TokenID is the verified integration token id, the subject of its gate.
+func (c ServiceCaller) TokenID() string {
+	return c.serviceIdentity.TokenID
+}
+
+// Principal is the integration label the token was issued under.
+func (c ServiceCaller) Principal() string {
+	return c.serviceIdentity.Principal
+}
+
+// TenantID is the tenant the token was issued for, never client input.
+func (c ServiceCaller) TenantID() string {
+	return c.serviceIdentity.TenantID
+}
+
+// ServiceCallerFromHTTP reads the service identity the route installed after
+// authenticating the bearer token. A request that names a tenant must name
+// the tenant of its token; a missing tenant selects the token's own.
+func ServiceCallerFromHTTP(
+	ctx context.Context,
+	tenant string,
+) (ServiceCaller, error) {
+	if ctx == nil {
+		return ServiceCaller{}, domain.ErrUnauthenticated
+	}
+
+	identity, ok := httpauth.ServiceFromContext(ctx)
+	if !ok || identity.TokenID == "" || identity.TenantID == "" ||
+		identity.Principal == "" {
+		return ServiceCaller{}, domain.ErrUnauthenticated
+	}
+
+	if tenant != "" && tenant != identity.TenantID {
+		return ServiceCaller{}, domain.ErrForbidden
+	}
+
+	return ServiceCaller{serviceIdentity: identity}, nil
+}
+
+// NewServiceAuthorizer authorizes an integration principal with exactly the
+// permissions of its mapped role, in the tenant of its token and nowhere
+// else. The subject is the token id; the principal never gains a membership.
+func NewServiceAuthorizer(
+	policy *rbac.Policy,
+	principal string,
+) (*rbac.Authorizer, error) {
+	role, ok := serviceRoles[principal]
+	if !ok {
+		return nil, rbac.ErrUnconfigured
+	}
+
+	return rbac.NewAuthorizer(
+		policy,
+		rbac.RoleResolverFunc(
+			func(
+				_ context.Context,
+				subject string,
+				scope rbac.Scope,
+			) ([]rbac.RoleID, error) {
+				if subject == "" || scope.TenantID == "" {
+					return nil, domain.ErrUnauthenticated
+				}
+
+				return []rbac.RoleID{role}, nil
+			}),
+		rbac.Options{RequireTenant: true})
+}

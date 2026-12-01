@@ -1,0 +1,90 @@
+package transport
+
+import (
+	"net/http"
+	"strings"
+)
+
+// maxWireHeaders bounds the extra headers an authored wire response may set.
+const maxWireHeaders = 8
+
+// wireReserved lists headers the generated handler owns: framing, cookies
+// and hop-by-hop fields never come from authored code.
+var wireReserved = map[string]bool{
+	"Content-Length":    true,
+	"Content-Type":      true,
+	"Connection":        true,
+	"Set-Cookie":        true,
+	"Transfer-Encoding": true,
+	"Trailer":           true,
+	"Upgrade":           true,
+}
+
+// WireRequestHeader copies a request's headers for authored code without the
+// credentials the generated route gate consumed.
+func WireRequestHeader(header http.Header) http.Header {
+	clone := header.Clone()
+	clone.Del("Authorization")
+	clone.Del("Cookie")
+
+	return clone
+}
+
+// WriteWire writes exactly what an authored wire = "custom" operation
+// returned: the status, the Content-Type and the body, with no envelope. The
+// response is checked first; an invalid one (a status outside 200-599, a
+// reserved or oversized header set) is a server fault and answers with the
+// default internal-error envelope instead of a partial response.
+func WriteWire(
+	w http.ResponseWriter,
+	r *http.Request,
+	status int,
+	contentType string,
+	header http.Header,
+	body []byte,
+) {
+	if status < 200 || status > 599 || status == http.StatusNoContent &&
+		len(body) != 0 || len(header) > maxWireHeaders ||
+		strings.ContainsAny(contentType, "\r\n") {
+		Error(w, r, http.StatusInternalServerError, "internal_error")
+
+		return
+	}
+
+	for name, values := range header {
+		if wireReserved[http.CanonicalHeaderKey(name)] {
+			Error(w, r, http.StatusInternalServerError, "internal_error")
+
+			return
+		}
+
+		for _, value := range values {
+			if strings.ContainsAny(value, "\r\n") {
+				Error(w, r, http.StatusInternalServerError, "internal_error")
+
+				return
+			}
+		}
+	}
+
+	out := w.Header()
+
+	for name, values := range header {
+		for _, value := range values {
+			out.Add(name, value)
+		}
+	}
+
+	// An unset Content-Type stays unset: a nil entry stops net/http from
+	// sniffing one out of the body.
+	if contentType == "" {
+		out["Content-Type"] = nil
+	} else {
+		out.Set("Content-Type", contentType)
+	}
+
+	w.WriteHeader(status)
+
+	// A write error after the header cannot be recovered.
+	_, _ = w.Write(body)
+}

@@ -56,6 +56,9 @@ type Registrar struct {
 	Logger      *slog.Logger
 	Policy      *rbac.Policy
 	Sessions    *httpauth.Transport
+{{- if .HasIntegration}}
+	Services    *httpauth.Transport
+{{- end}}
 	Idempotency *httpidem.Handler
 }
 
@@ -181,6 +184,23 @@ func (reg Registrar) Handle(endpoint paths.Endpoint, handler http.HandlerFunc) {
 		) {
 			Error(w, r, 401, "unauthenticated")
 		})
+{{- if .HasIntegration}}
+	} else if endpoint.Service != "" {
+
+		// An integration route accepts only its token: Services rejects
+		// session cookies and user bearer tokens, and without a configured
+		// transport the route fails closed.
+		if reg.Services == nil {
+			secured = http.HandlerFunc(func(
+				w http.ResponseWriter,
+				r *http.Request,
+			) {
+				Error(w, r, 401, "unauthenticated")
+			})
+		} else {
+			secured = reg.Services.RequireService(invoke)
+		}
+{{- end}}
 	}
 
 	reg.Router.Method(endpoint.Method, endpoint.Path, secured)

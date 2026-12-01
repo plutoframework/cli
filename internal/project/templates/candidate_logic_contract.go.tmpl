@@ -43,7 +43,7 @@ var _ func(
 	{{if .Provision}}scope.Provisioning{{else}}scope.Execution{{end}},
 	{{.Action}}Ports,
 {{- if not .EachTenant}}
-	models.{{.Action}}Request,
+	{{.Request}},
 {{- if .IsStream}}
 	scope.Stream[{{.StreamIn}}, {{.StreamOut}}],
 {{- end}}

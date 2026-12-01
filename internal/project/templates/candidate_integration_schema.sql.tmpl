@@ -1,0 +1,15 @@
+-- Optional service-caller integration tokens (pluto-auth migration 006). Apply
+-- explicitly, never at startup. It needs no accounts, sessions or foreign
+-- keys. Only token digests are stored; the secret is shown once at issuance.
+CREATE TABLE pluto_auth_integration_tokens (
+    id text PRIMARY KEY CHECK (id <> ''),
+    token_digest bytea NOT NULL UNIQUE CHECK (octet_length(token_digest) = 32),
+    tenant_id text NOT NULL CHECK (tenant_id <> ''),
+    principal text NOT NULL CHECK (principal <> ''),
+    created_at timestamptz NOT NULL,
+    rotated_at timestamptz,
+    revoked_at timestamptz
+);
+
+CREATE INDEX pluto_auth_integration_tokens_tenant_idx
+    ON pluto_auth_integration_tokens (tenant_id, principal);
