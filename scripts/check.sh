@@ -9,11 +9,12 @@ go vet ./...
 # Tests run sqlc from temp directories outside this repository. A mise shim
 # picks its version from cwd and fails there, so mise exec puts the pinned
 # tool bin directories on PATH instead. The internal/cli suite compiles
-# generated applications and takes about ten minutes, so the default go test
-# timeout is raised.
+# generated applications and takes about 510s on an idle host, so Go's default
+# 10m test timeout is too tight under load. The explicit 20m timeout leaves
+# roughly double the idle runtime as headroom; raise it if the suite grows.
 if command -v mise >/dev/null 2>&1; then
-  mise exec -- go test -timeout 30m ./...
+  mise exec -- go test -timeout 20m ./...
 else
-  go test -timeout 30m ./...
+  go test -timeout 20m ./...
 fi
 go build ./cmd/pluto
