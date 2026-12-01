@@ -190,7 +190,7 @@ func machineAuthOnly(auth string) string {
 
 // isMachine reports a machine-authenticated operation.
 func (o Operation) isMachine() bool {
-	return o.Auth != ""
+	return o.Auth != "" && !o.isIntegration()
 }
 
 // allLookups are the declared tenant-root lookups plus the machine lookups

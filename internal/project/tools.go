@@ -5,10 +5,14 @@ import (
 	"strings"
 )
 
-// AuthVersion pins the published root and password modules.
-const AuthVersion = "v0.4.0"
+// AuthVersion pins the root and password modules to the pluto-auth revision
+// that adds integration tokens (pluto-auth#24, c8d2770) with the store pins
+// of #25 to #27 (a633677). Every auth module pins the same commit.
+const AuthVersion = "v0.4.1-0.20261129064153-a6336774984b"
 
-const AuthPostgresVersion = "v0.5.0"
+// AuthPostgresVersion pins the Postgres store, whose migration 006 owns the
+// integration token table, to the same pluto-auth commit.
+const AuthPostgresVersion = "v0.5.1-0.20261129064153-a6336774984b"
 
 const CoreVersion = "v0.4.0"
 
