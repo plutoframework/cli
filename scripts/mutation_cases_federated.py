@@ -38,7 +38,7 @@ cases = [
     ),
     (
         "federated trust methods are bound to the admin resource",
-        "internal/project/templates/candidate_machine_federated.go.tmpl",
+        "internal/project/templates/candidate_machine_trust.go.tmpl",
         "resource == config.adminResource",
         "true",
         "./internal/project#TestFederatedVerifierRuns",

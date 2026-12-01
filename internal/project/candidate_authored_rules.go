@@ -152,6 +152,7 @@ func addAuthoredRules(
 		if m.HasFederated() {
 			rules.managed[machineFederatedFile] = true
 			rules.managed[machineJWTFile] = true
+			rules.managed[machineTrustFile] = true
 		}
 
 		rules.addCapability(

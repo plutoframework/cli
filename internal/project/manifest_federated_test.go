@@ -247,6 +247,7 @@ func TestFederatedManagedRender(t *testing.T) {
 	for _, path := range []string{
 		machineFederatedFile,
 		machineJWTFile,
+		machineTrustFile,
 		machineFederationMigration,
 	} {
 		if len(first[path]) == 0 {
@@ -399,6 +400,8 @@ func TestFederatedDocumentsAndSQLChecks(t *testing.T) {
 		"admin_resource",
 		"idempotency",
 		"fixed fields",
+		`principal = "<federated principal id>"`,
+		`response = "object"`,
 	} {
 		if !strings.Contains(agents, want) {
 			t.Fatalf("generated AGENTS.md omits %q", want)
@@ -432,7 +435,11 @@ func TestFederatedDocumentsAndSQLChecks(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{`trust = "create"`, "trustShapes"} {
+	for _, want := range []string{
+		`trust = "create"`,
+		"trustShapes",
+		`principal = "<federated id>"`,
+	} {
 		if !strings.Contains(string(candidate), want) {
 			t.Fatalf("CANDIDATE.md omits %q", want)
 		}
@@ -455,5 +462,47 @@ func TestFederatedDocumentsAndSQLChecks(t *testing.T) {
 	if got := protected(federatedFixture(t)); !slices.Contains(got, "role") ||
 		!slices.Contains(got, "public_key") || !slices.Contains(got, "state") {
 		t.Fatalf("protected columns of a federated table: %v", got)
+	}
+}
+
+// The federated files are managed, so a manifest that declares several
+// federated principals must not push one past the line limit that pluto vet
+// enforces on project files.
+func TestFederatedManagedFilesStayWithinCeiling(t *testing.T) {
+	m := federatedFixture(t)
+
+	files, err := candidateManaged(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data := dataFor(m, Endpoint{})
+	views := federatedData(m)
+
+	for index := range 8 {
+		view := views[0]
+		view.ID = view.ID + strings.Repeat("x", index+1)
+		views = append(views, view)
+	}
+
+	data.Machine.Federated = views
+
+	for path, name := range map[string]string{
+		machineFederatedFile: "candidate_machine_federated.go",
+		machineJWTFile:       "candidate_machine_jwt.go",
+		machineTrustFile:     "candidate_machine_trust.go",
+	} {
+		source, err := render(name, data)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+
+		files[path+".many"] = source
+	}
+
+	for path, source := range files {
+		if lines := strings.Count(string(source), "\n"); lines > 1000 {
+			t.Errorf("%s renders %d lines, over 1000", path, lines)
+		}
 	}
 }

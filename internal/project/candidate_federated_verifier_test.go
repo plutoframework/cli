@@ -39,6 +39,7 @@ func TestFederatedVerifierRuns(t *testing.T) {
 		machineStorageFile,
 		machineFederatedFile,
 		machineJWTFile,
+		machineTrustFile,
 	} {
 		if len(files[path]) == 0 {
 			t.Fatalf("missing %s", path)

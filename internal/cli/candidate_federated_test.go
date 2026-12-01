@@ -81,6 +81,7 @@ func federatedApp(t *testing.T) string {
 		"internal/storage/machineauth/machineauth_gen.go",
 		"internal/storage/machineauth/federated_gen.go",
 		"internal/storage/machineauth/federated_jwt_gen.go",
+		"internal/storage/machineauth/federated_trust_gen.go",
 		"internal/adapters/gateways/store.go",
 		"internal/logic/gateways/trustcreate_trust_gen.go",
 		"internal/logic/gateways/trustlist_trust_gen.go",

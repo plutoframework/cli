@@ -12,7 +12,8 @@ import (
 const (
 	machineFederatedFile = "internal/storage/machineauth/" +
 		"federated_gen.go"
-	machineJWTFile = "internal/storage/machineauth/federated_jwt_gen.go"
+	machineJWTFile   = "internal/storage/machineauth/federated_jwt_gen.go"
+	machineTrustFile = "internal/storage/machineauth/federated_trust_gen.go"
 
 	machineFederationMigration = "db/migrations/" +
 		"102_machine_federation.sql"
@@ -82,6 +83,7 @@ func candidateFederatedManaged(
 	for path, name := range map[string]string{
 		machineFederatedFile: "candidate_machine_federated.go",
 		machineJWTFile:       "candidate_machine_jwt.go",
+		machineTrustFile:     "candidate_machine_trust.go",
 	} {
 		source, err := render(name, data)
 		if err != nil {

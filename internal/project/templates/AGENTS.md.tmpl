@@ -118,9 +118,10 @@ Authored seams (candidate): declare, then write only authored role files.
   token goes in the enroll operation's `token` field) plus its own ed25519
   key. Tenant and role come from a per-tenant trust entry, never the request.
   Entries are managed by three generated operations, declared once each with
-  `trust = "create"`, `"list"` and `"delete"` (`body = "authored"`, the
-  principal's `admin_permission`, `admin_resource` and
-  `resource_policy = "tenant"`). Their bodies are generated: never write one,
+  `trust = "create"`, `"list"` and `"delete"` (`body = "authored"`,
+  `principal = "<federated principal id>"`, the principal's
+  `admin_permission`, `admin_resource`, `resource_policy = "tenant"` and
+  `response = "object"`). Their bodies are generated: never write one,
   and never call the trust methods of a transaction yourself (they return
   `ErrTrustForbidden` outside those bodies). Create and delete are writes with
   `idempotency = "exempt"` and a `replay_reason`; list is a read with

@@ -380,17 +380,17 @@ admin_resource = "gateways.trust"          # gate resource of the trust operatio
 - Three generated operations administer entries; the bodies are generated, so
   authored code never touches the table. Declare one each with
   `trust = "create"`, `"list"` and `"delete"`: `body = "authored"` (the
-  protected gate), `permission = admin_permission`, `resource = admin_resource`,
-  `resource_policy = "tenant"`, `response = "object"`, no scope, auth, ports,
-  query, path, collection or rate limit. Create and delete are writes with
-  `idempotency = "exempt"` and a `replay_reason`; list is a read with
-  `idempotency = "none"`. Models have fixed fields (`trustShapes`): create
-  takes `issuer`, `audience`, `subject`, `role`, `claims` and returns those
-  plus `id`; list returns `entries`; delete takes and returns `id`. Only trust
-  operations may sit on `admin_resource`; elsewhere the transaction's trust
-  methods return `scope.ErrTrustForbidden`. Enrollment creates the machine
-  row, so its other columns need defaults; authored SQL may not name
-  `role_column` (ARCH612).
+  protected gate), `principal = "<federated id>"`, `permission =
+  admin_permission`, `resource = admin_resource`, `resource_policy =
+  "tenant"`, `response = "object"`, no scope, auth, ports, query, path,
+  collection or rate limit. Create and delete are writes with `idempotency =
+  "exempt"` and a `replay_reason`; list is a read with `idempotency = "none"`.
+  Models have fixed fields (`trustShapes`): create takes `issuer`, `audience`,
+  `subject`, `role`, `claims` and returns those plus `id`; list returns
+  `entries`; delete takes and returns `id`. Only trust operations may sit on
+  `admin_resource`; elsewhere the transaction's trust methods return
+  `scope.ErrTrustForbidden`. Enrollment creates the machine row, so its other
+  columns need defaults; authored SQL may not name `role_column` (ARCH612).
 - An entry's audience is bound to its tenant: the named audience (or the
   default), `:` and the query-escaped tenant id, as the list operation returns
   it. The issuer puts it in `aud`, so no other tenant's entry can capture it.
