@@ -206,11 +206,13 @@ func checkCandidateShard(path string, source []byte) error {
 	); lines > candidateShardBudget {
 		return fmt.Errorf(
 			"group %q: factory shard %s has %d lines after formatting, over "+
-				"the %d-line limit; move operations of this group into "+
-				"another group",
+				"the %d-line shard budget (the file limit is %d lines, "+
+				"and formatting needs headroom); move operations of this "+
+				"group into another group",
 			group,
 			path,
 			lines,
+			candidateShardBudget,
 			candidateShardLimit,
 		)
 	}
@@ -678,7 +680,7 @@ func writeCandidateGroupHandlers(
 	handler%d, err := %sjobs.New%sHandler(
 		r.Operations.%s,
 		r.candidateRuntimeManager,
-		credentials.%s,
+		workerCredentials.%s,
 	)
 	if err != nil {
 		return err
@@ -706,7 +708,7 @@ func writeCandidateGroupHandlers(
 		source,
 		"\n// %[1]s binds the worker handlers of group %[2]s.\n"+
 			"func %[1]s(\n\tr *CandidateRuntime,\n"+
-			"\tcredentials CandidateWorkerCredentials,\n"+
+			"\tworkerCredentials CandidateWorkerCredentials,\n"+
 			"\thandlers map[jobs.Kind]jobs.Handler,\n) error {%[3]s\n"+
 			"\treturn nil\n}\n",
 		candidateHandlersName(group),

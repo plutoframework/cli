@@ -23,7 +23,7 @@ func writeEachTenantOperation(
 	for _, id := range operation.Ports {
 		fmt.Fprintf(
 			&ports,
-			"%s: adapters.%s, ",
+			"\t\t\t%s: adapters.%s,\n",
 			modelName(id),
 			adapterField(Port{ID: id}),
 		)
@@ -90,7 +90,7 @@ func writeEachTenantOperation(
 		symbol(operation.Endpoint()),
 		operation.Group,
 		operation.Action,
-		ports.String(),
+		candidatePortLiteral(ports.String()),
 	)
 }
 
@@ -136,7 +136,7 @@ func writeEachTenantGroupHandlers(
 		fmt.Fprintf(
 			source,
 			`
-	tenantJob%[1]s, err := r.Operations.%[1]s.Handler(credentials.%[1]s)
+	tenantJob%[1]s, err := r.Operations.%[1]s.Handler(workerCredentials.%[1]s)
 	if err != nil {
 		return err
 	}

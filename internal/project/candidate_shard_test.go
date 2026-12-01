@@ -3,8 +3,12 @@ package project
 import (
 	"bytes"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -313,5 +317,80 @@ func TestApplyDropsLegacyFactoryFromLock(t *testing.T) {
 
 	if _, stale := after[CandidateLegacyFactory]; stale {
 		t.Fatalf("the lock still records the retired factory: %v", after)
+	}
+}
+
+// TestCandidateFactoryFilesUseEveryImport parses each rendered factory file
+// and requires every import to be referenced by an unresolved identifier. A
+// parameter that shadows a package makes the import unused, which Go rejects.
+func TestCandidateFactoryFilesUseEveryImport(t *testing.T) {
+	fixtures := map[string]Manifest{
+		"tenant jobs":  tenantJobFixture(t),
+		"seams":        generatableSeamFixture(t),
+		"device":       deviceFixture(t),
+		"machine":      machineFixture(t),
+		"system":       systemFixture(t),
+		"large single": largeFactoryFixture(t, 22),
+	}
+
+	for name, m := range fixtures {
+		t.Run(name, func(t *testing.T) {
+			files, err := candidateManaged(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, factory := range candidateFactoryPaths(m.Operations) {
+				source, ok := files[factory]
+				if !ok {
+					t.Fatalf("factory file %s is not rendered", factory)
+				}
+
+				assertImportsUsed(t, factory, source)
+			}
+		})
+	}
+}
+
+func assertImportsUsed(t *testing.T, file string, source []byte) {
+	t.Helper()
+
+	parsed, err := parser.ParseFile(
+		token.NewFileSet(),
+		file,
+		source,
+		parser.ParseComments,
+	)
+	if err != nil {
+		t.Fatalf("%s does not parse: %v\n%s", file, err, source)
+	}
+
+	used := map[string]bool{}
+	for _, identifier := range parsed.Unresolved {
+		used[identifier.Name] = true
+	}
+
+	for _, spec := range parsed.Imports {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		local := path.Base(importPath)
+		if strings.HasPrefix(local, "v") && len(local) < 4 {
+			local = path.Base(path.Dir(importPath))
+		}
+
+		if spec.Name != nil {
+			local = spec.Name.Name
+		}
+
+		if local == "_" || local == "." {
+			continue
+		}
+
+		if !used[local] {
+			t.Errorf("%s imports %q but never uses it", file, importPath)
+		}
 	}
 }
