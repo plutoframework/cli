@@ -29,7 +29,7 @@ func Check(ctx context.Context, cfg Config) ([]Diagnostic, error) {
 		diagnostics = append(diagnostics, newDiagnostic(
 			"pluto.toml",
 			1,
-			"sqlc is required to verify authored SQL but was not found: "+
+			"sqlc is required to verify authored SQL but was not found or cannot run: "+
 				err.Error(),
 			"Install the pinned sqlc (mise install) or set the sqlc path; "+
 				"authored SQL fails closed without it.",
@@ -64,7 +64,24 @@ func findSQLC(cfg Config) (string, error) {
 		return cfg.SQLCPath, nil
 	}
 
-	return exec.LookPath("sqlc")
+	path, err := exec.LookPath("sqlc")
+	if err != nil {
+		return "", err
+	}
+
+	// Version-manager shims choose the version from the working directory,
+	// so confirm sqlc runs from the project root, where the checks run it.
+	probe := exec.Command(path, "version")
+	probe.Dir = cfg.Root
+
+	if out, err := probe.CombinedOutput(); err != nil {
+		return "", fmt.Errorf(
+			"%s cannot run (unresolved version-manager shim?): %w: %s",
+			path, err, strings.TrimSpace(string(out)),
+		)
+	}
+
+	return path, nil
 }
 
 func tableMap(cfg Config) map[string]Table {
