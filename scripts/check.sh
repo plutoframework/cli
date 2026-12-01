@@ -27,7 +27,25 @@ $runner go test -timeout "$timeout" ./...
 # proxy, compiles it, runs pluto vet and runs its race tests. Unlike the
 # tests above it must not skip: a skipped or missing run fails the check.
 lane="$(mktemp)"
-trap 'rm -f "$lane"' EXIT
+sqlc_bin=""
+trap 'rm -f "$lane"; [ -z "$sqlc_bin" ] || rm -rf "$sqlc_bin"' EXIT
+
+# The lane needs a runnable sqlc. Hosts without mise (such as CI) have none,
+# so install the version pinned in mise.toml into a temporary directory.
+if [ -z "$runner" ] && ! command -v sqlc >/dev/null 2>&1; then
+  sqlc_version="$(sed -n \
+    's|^"go:github.com/sqlc-dev/sqlc/cmd/sqlc" = "\(.*\)"$|\1|p' mise.toml)"
+  if [ -z "$sqlc_version" ]; then
+    echo "sqlc version not found in mise.toml" >&2
+    exit 1
+  fi
+  sqlc_bin="$(mktemp -d)"
+  GOBIN="$sqlc_bin" go install \
+    "github.com/sqlc-dev/sqlc/cmd/sqlc@v$sqlc_version"
+  PATH="$sqlc_bin:$PATH"
+  export PATH
+fi
+
 # shellcheck disable=SC2086
 if ! PLUTO_CLI_SCIM_PINNED=1 $runner go test -timeout "$timeout" -count=1 \
   -v -run '^TestCandidateSCIMPinned$' ./internal/cli >"$lane" 2>&1; then
