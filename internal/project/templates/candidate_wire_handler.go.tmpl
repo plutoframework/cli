@@ -1,0 +1,93 @@
+package {{.Group}}
+
+import (
+	"errors"
+	"io"
+	"net/http"
+
+	"{{.Module}}/internal/access"
+	operations "{{.Module}}/internal/operations/{{.Group}}"
+	"{{.Module}}/internal/paths"
+	"{{.Module}}/internal/scope"
+	"{{.Module}}/internal/transport"
+{{- if .PathValues}}
+	"github.com/go-chi/chi/v5"
+{{- end}}
+)
+
+type {{.Action}}Operations = operations.{{.Action}}Boundary
+
+// Register{{.Action}} serves a custom wire profile. The caller is verified
+// first and the gate authenticates, binds the tenant and checks the
+// permission before authored code runs. What the body returns is written
+// exactly: status, Content-Type and bytes, with no envelope. A rejection by
+// the caller check or the gate keeps the default error envelope.
+func Register{{.Action}}(
+	reg transport.Registrar,
+	operation {{.Action}}Operations,
+	bodyLimit int64,
+) {
+	reg.Handle(
+		paths.{{.Symbol}},
+		func(w http.ResponseWriter, r *http.Request) {
+{{- if .Service}}
+			caller, err := access.ServiceCallerFromHTTP(
+				r.Context(),
+				r.Header.Get("X-Tenant-ID"))
+{{- else}}
+			caller, err := access.CallerFromHTTP(
+				r.Context(),
+				r.Header.Get("X-Tenant-ID"))
+{{- end}}
+			if err != nil {
+				transport.OperationError(w, r, err)
+
+				return
+			}
+
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, bodyLimit))
+			if err != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					transport.Error(w, r, 413, "body_too_large")
+
+					return
+				}
+
+				transport.Error(w, r, 400, "invalid_body")
+
+				return
+			}
+
+			response, err := operation.Execute(
+				r.Context(),
+				caller,
+				scope.WireRequest{
+					Method: r.Method,
+					Path:   r.URL.Path,
+					Query:  r.URL.Query(),
+					Header: transport.WireRequestHeader(r.Header),
+{{- if .PathValues}}
+					PathValues: map[string]string{
+{{- range .PathValues}}
+						{{printf "%q" .}}: chi.URLParam(r, {{printf "%q" .}}),
+{{- end}}
+					},
+{{- end}}
+					Body: body,
+				})
+			if err != nil {
+				transport.OperationError(w, r, err)
+
+				return
+			}
+
+			transport.WriteWire(
+				w,
+				r,
+				response.Status,
+				response.ContentType,
+				response.Header,
+				response.Body)
+		})
+}

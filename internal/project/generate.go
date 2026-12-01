@@ -5,6 +5,7 @@ import (
 	"embed"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,9 @@ import (
 
 //go:embed templates/*
 var templates embed.FS
+
+// quotedString matches an interpreted Go string literal.
+var quotedString = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 
 type templateData struct {
 	Manifest             Manifest
@@ -420,6 +424,22 @@ func managedPublished(m Manifest) (map[string][]byte, error) {
 
 			response := e.Group + "." + e.Action + "Response{}"
 
+			if bound, ok := m.Operation(e.Operation); ok {
+				if bound.isIntegration() {
+					query += fmt.Sprintf(
+						"Service:%q,\n",
+						bound.IntegrationName(),
+					)
+				}
+
+				// A custom wire has no generated models: the body reads the
+				// raw request and returns the whole response.
+				if bound.isWire() {
+					query += fmt.Sprintf("Wire:%q,\n", bound.Wire)
+					request, response = "nil", "nil"
+				}
+			}
+
 			if streamed, ok := m.Operation(e.Operation); ok &&
 				streamed.isStream() {
 				spec, err := streamPathSpec(m, streamed, e)
@@ -445,7 +465,7 @@ func managedPublished(m Manifest) (map[string][]byte, error) {
 				e.Description,
 				e.Method,
 				e.Path,
-				!e.Public && e.Machine == "",
+				!e.Public && e.Machine == "" && e.Service == "",
 				d.Symbol,
 				e.Feature,
 				request,
@@ -475,7 +495,24 @@ func managedPublished(m Manifest) (map[string][]byte, error) {
 
 		register.WriteString("}\n")
 
-		files["internal/paths/"+name+"_gen.go"] = []byte(paths.String())
+		pathsSource := paths.String()
+
+		// A group of custom wire endpoints has no generated models: the
+		// catalog then never names the group's models package.
+		_, body, _ := strings.Cut(pathsSource, ")\n")
+		if !strings.Contains(
+			quotedString.ReplaceAllString(body, `""`),
+			name+".",
+		) {
+			pathsSource = strings.Replace(
+				pathsSource,
+				strconv.Quote(m.Project.Module+"/internal/models/"+name)+"\n",
+				"",
+				1,
+			)
+		}
+
+		files["internal/paths/"+name+"_gen.go"] = []byte(pathsSource)
 		files["internal/handlers/"+name+"/register_gen.go"] = []byte(
 			register.String(),
 		)

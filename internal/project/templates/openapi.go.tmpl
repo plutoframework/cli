@@ -38,7 +38,7 @@ func Document() ([]byte, error) {
 		}
 		{{- end}}
 
-		if !redirect {
+		if !redirect{{if .HasWire}} && endpoint.Wire == ""{{end}} {
 			responseSchema, err = modelSchema(endpoint.Response)
 			if err != nil {
 				return nil, fmt.Errorf("%s response: %w", endpoint.ID, err)
@@ -119,6 +119,30 @@ func Document() ([]byte, error) {
 				map[string]any{"machineSignature": []string{}},
 			}
 			operation["x-pluto-machine"] = endpoint.Machine
+		}
+		{{end}}
+
+		{{if .HasIntegration}}
+
+		if endpoint.Service != "" {
+			operation["security"] = []any{
+				map[string]any{"integrationToken": []string{}},
+			}
+			operation["x-pluto-integration"] = endpoint.Service
+		}
+		{{end}}
+
+		{{if .HasWire}}
+
+		if endpoint.Wire != "" {
+			operation["responses"].(map[string]any)[strconv.Itoa(
+				endpoint.SuccessStatus,
+			)] = map[string]any{
+				"description": "Authored response: status, Content-Type " +
+					"and body are produced by the application, not by an " +
+					"envelope.",
+			}
+			operation["x-pluto-wire"] = endpoint.Wire
 		}
 		{{end}}
 
@@ -307,6 +331,13 @@ func Document() ([]byte, error) {
 					"type":   "http",
 					"scheme": "bearer",
 				},
+{{- if .HasIntegration}}
+				"integrationToken": map[string]any{
+					"type":        "http",
+					"scheme":      "bearer",
+					"description": "Tenant-scoped integration token issued by an operator; session cookies and user bearer tokens are rejected.",
+				},
+{{- end}}
 {{- if .HasMachine}}
 				"machineSignature": map[string]any{
 					"type":        "apiKey",

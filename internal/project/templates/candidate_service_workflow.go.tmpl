@@ -1,0 +1,35 @@
+package {{.Group}}
+
+import (
+	"context"
+
+	"{{.Module}}/internal/access"
+	logic "{{.Module}}/internal/logic/{{.Group}}"
+{{- if not .Authored.Wire}}
+	models "{{.Module}}/internal/models/{{.Group}}"
+{{- end}}
+	"{{.Module}}/internal/scope"
+	rbac "github.com/plutoframework/pluto-rbac"
+)
+
+// execute is the only caller of the authored body. It binds the verified
+// integration token, its tenant and this operation's fixed resource, so every
+// data access the body makes rechecks the mapped role's permission and the
+// resource policy.
+func (operation *{{.Action}}) execute(
+	ctx context.Context,
+	execution *rbac.Execution,
+	caller access.ServiceCaller,
+	request {{.Authored.Request}},
+) ({{.Authored.Returns}}) {
+	return logic.{{.Action}}(
+		ctx,
+		scope.BindService(
+			execution,
+			operation.{{lowerFirst .Action}}Gate,
+			caller.TokenID(),
+			caller.TenantID(),
+			{{q .Authored.Resource}}),
+		operation.{{lowerFirst .Action}}Ports,
+		request)
+}

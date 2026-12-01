@@ -6,11 +6,13 @@ import (
 	"{{.Module}}/internal/access"
 	commonDomain "{{.Module}}/internal/domain"
 	logic "{{.Module}}/internal/logic/{{.Group}}"
+{{- if not .Authored.Wire}}
 	models "{{.Module}}/internal/models/{{.Group}}"
+{{- end}}
 {{- if .Authored.MachineEvent}}
 	machineauth "{{.Module}}/internal/ports/machineauth"
 {{- end}}
-{{- if .Manifest.DeviceOn}}
+{{- if or .Manifest.DeviceOn .Authored.Wire}}
 	"{{.Module}}/internal/scope"
 {{- end}}
 {{- if .Authored.Pagination}}
@@ -24,7 +26,7 @@ type {{.Action}}Boundary interface {
 	Prepare(
 		context.Context,
 		access.Caller,
-		models.{{.Action}}Request) (*{{.Action}}Intent, error)
+		{{.Authored.Request}}) (*{{.Action}}Intent, error)
 	AuthorizeIntent(context.Context, *{{.Action}}Intent) (access.Actor, error)
 	ExecutePrepared(
 		context.Context,
@@ -32,12 +34,12 @@ type {{.Action}}Boundary interface {
 	Execute(
 		context.Context,
 		access.Caller,
-		models.{{.Action}}Request) ({{.Authored.Returns}})
+		{{.Authored.Request}}) ({{.Authored.Returns}})
 {{- if .Authored.MachineEvent}}
 	ExecuteMachine(
 		context.Context,
 		machineauth.Verified,
-		models.{{.Action}}Request) ({{.Authored.Returns}})
+		{{.Authored.Request}}) ({{.Authored.Returns}})
 {{- end}}
 }
 
@@ -48,7 +50,7 @@ type {{.Action}}Boundary interface {
 type {{.Action}}Intent struct {
 	{{lowerFirst .Action}}IntentOwner   *{{.Action}}
 	{{lowerFirst .Action}}IntentCaller  access.Caller
-	{{lowerFirst .Action}}IntentRequest models.{{.Action}}Request
+	{{lowerFirst .Action}}IntentRequest {{.Authored.Request}}
 }
 
 // {{.Action}} gates the authored body logic.{{.Action}}. The body is reachable
@@ -72,7 +74,7 @@ func (*{{.Action}}) sealed{{.Action}}() {}
 
 func (operation *{{.Action}}) intent(
 	caller access.Caller,
-	input models.{{.Action}}Request,
+	input {{.Authored.Request}},
 ) (*{{.Action}}Intent, error) {
 	if operation == nil || caller.Identity() == nil {
 		return nil, commonDomain.ErrUnauthenticated
@@ -128,7 +130,7 @@ func (operation *{{.Action}}) within(
 func (operation *{{.Action}}) Prepare(
 	ctx context.Context,
 	caller access.Caller,
-	input models.{{.Action}}Request,
+	input {{.Authored.Request}},
 ) (*{{.Action}}Intent, error) {
 	intent, err := operation.intent(caller, input)
 	if err != nil {
@@ -207,7 +209,7 @@ func (operation *{{.Action}}) ExecutePrepared(
 func (operation *{{.Action}}) Execute(
 	ctx context.Context,
 	caller access.Caller,
-	input models.{{.Action}}Request,
+	input {{.Authored.Request}},
 ) ({{.Authored.Returns}}) {
 	intent, err := operation.intent(caller, input)
 	if err != nil {
@@ -231,7 +233,7 @@ func (operation *{{.Action}}) Execute(
 func (operation *{{.Action}}) ExecuteMachine(
 	ctx context.Context,
 	verified machineauth.Verified,
-	input models.{{.Action}}Request,
+	input {{.Authored.Request}},
 ) ({{.Authored.Returns}}) {
 {{- if .Authored.Result}}
 	var zero {{.Authored.Result}}

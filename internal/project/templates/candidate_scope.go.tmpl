@@ -19,6 +19,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+{{- if .HasWire}}
+	"net/http"
+	"net/url"
+{{- end}}
 {{- if .HasFederated}}
 	"strings"
 {{- end}}
@@ -38,6 +42,9 @@ import (
 	jobspostgres "github.com/plutoframework/pluto-jobs/stores/postgres"
 	commonDomain "{{.Module}}/internal/domain"
 	identitygate "github.com/plutoframework/pluto-rbac/identity"
+{{- if .HasIntegration}}
+	rbac "github.com/plutoframework/pluto-rbac"
+{{- end}}
 {{- if .HasMachine}}
 
 	machineauth "{{.Module}}/internal/ports/machineauth"
@@ -65,6 +72,12 @@ type Execution struct {
 	// scopeMachine is set instead of scopeExecution for a machine caller.
 	scopeMachine *machineauth.Verified
 {{- end}}
+{{- if .HasIntegration}}
+
+	// scopeService is set instead of scopeExecution for an integration-token
+	// caller.
+	scopeService *serviceBinding
+{{- end}}
 {{- if .Manifest.DeviceOn}}
 
 	scopeActor Actor
@@ -79,6 +92,11 @@ func (e Execution) SubjectID() string {
 		return e.scopeMachine.MachineID()
 	}
 {{end}}
+{{- if .HasIntegration}}
+	if e.scopeService != nil {
+		return e.scopeService.subject
+	}
+{{end}}
 	if e.scopeExecution == nil {
 		return ""
 	}
@@ -91,6 +109,11 @@ func (e Execution) Tenant() Tenant {
 {{- if .HasMachine}}
 	if e.scopeMachine != nil {
 		return Tenant{scopeTenant: e.scopeMachine.TenantID()}
+	}
+{{end}}
+{{- if .HasIntegration}}
+	if e.scopeService != nil {
+		return Tenant{scopeTenant: e.scopeService.tenant}
 	}
 {{end}}
 	if e.scopeExecution == nil {
@@ -192,6 +215,11 @@ func (d DB) within(
 {{- if .HasMachine}}
 	if e.scopeMachine != nil {
 		return d.withinMachine(ctx, e.scopeMachine, mode, run)
+	}
+{{end}}
+{{- if .HasIntegration}}
+	if e.scopeService != nil {
+		return d.withinService(ctx, e.scopeService, mode, run)
 	}
 {{end}}
 	if d.scopeDBPool == nil || e.scopeExecution == nil ||
@@ -834,5 +862,98 @@ func BindActor(
 	bound.scopeActor, _ = ctx.Value(actorContextKey{}).(Actor)
 
 	return bound
+}
+{{- end}}
+{{- if .HasIntegration}}
+
+// serviceBinding is the verified identity of an integration-token caller: the
+// token id as subject, the tenant the token was issued for and the live
+// permission requirement of the operation. It holds no bearer credential.
+type serviceBinding struct {
+	requirement *rbac.ResourceRequirement
+	execution   *rbac.Execution
+	subject     string
+	tenant      string
+	resource    string
+}
+
+// withinService opens a tenant transaction for an integration token. The
+// mapped role's permission and the resource policy are rechecked before the
+// body's first statement; the token itself was authenticated for this
+// request, and a later revocation applies to the next request.
+func (d DB) withinService(
+	ctx context.Context,
+	service *serviceBinding,
+	mode pgx.TxAccessMode,
+	run func(context.Context, Tx) error,
+) error {
+	if d.scopeDBPool == nil || service == nil || service.requirement == nil ||
+		service.execution == nil || service.tenant == "" || run == nil {
+		return ErrNoTenant
+	}
+
+	return service.requirement.Use(
+		ctx,
+		service.execution,
+		service.subject,
+		rbac.Scope{TenantID: service.tenant},
+		service.resource,
+		func(ctx context.Context) error {
+			return d.transact(
+				ctx,
+				mode,
+				Tenant{scopeTenant: service.tenant},
+				service.subject,
+{{- if .HasFederated}}
+				inResource(service.resource, run),
+{{- else}}
+				run,
+{{- end}}
+			)
+		},
+	)
+}
+
+// BindService is a capability: only generated integration workflows may call
+// it. The Execution of the body carries the token id as its subject and the
+// tenant the token was issued for; its permission is the mapped role's.
+func BindService(
+	execution *rbac.Execution,
+	requirement *rbac.ResourceRequirement,
+	subject, tenant, resource string,
+) Execution {
+	return Execution{scopeService: &serviceBinding{
+		requirement: requirement,
+		execution:   execution,
+		subject:     subject,
+		tenant:      tenant,
+		resource:    resource,
+	}}
+}
+{{- end}}
+{{- if .HasWire}}
+
+// WireRequest is the whole request of a wire = "custom" operation, after the
+// generated route gate authenticated the caller, bound the tenant and checked
+// the permission. Body is bounded by the server body limit. Header never
+// carries Authorization or Cookie. PathValues holds the raw {segments} of the
+// route; validate them before use.
+type WireRequest struct {
+	Method     string
+	Path       string
+	Query      url.Values
+	Header     http.Header
+	PathValues map[string]string
+	Body       []byte
+}
+
+// WireResponse is the whole response of a wire = "custom" operation. The
+// generated handler writes Status, ContentType and Body exactly; Header adds
+// at most a few extra headers. Nothing is wrapped or re-encoded.
+type WireResponse struct {
+	Status      int
+	ContentType string
+	Header      http.Header
+	Body        []byte
 }
 {{- end}}

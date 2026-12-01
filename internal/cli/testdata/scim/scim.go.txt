@@ -1,0 +1,55 @@
+package scim
+
+import (
+	"encoding/json"
+	"strconv"
+
+	models "example.test/scimapp/internal/models/scim"
+	rules "example.test/scimapp/internal/rules/scim"
+	"example.test/scimapp/internal/scope"
+)
+
+// respond builds a SCIM response; the generated handler writes it as is.
+func respond(status int, body any) scope.WireResponse {
+	data, err := json.Marshal(body)
+	if err != nil {
+		data = []byte(`{}`)
+	}
+
+	return scope.WireResponse{
+		Status:      status,
+		ContentType: rules.ContentType,
+		Body:        data,
+	}
+}
+
+// failure is a SCIM error body: the protocol, not the default envelope.
+func failure(status int, detail string) scope.WireResponse {
+	return respond(status, map[string]any{
+		"schemas": []string{rules.ErrorSchema},
+		"status":  jsonStatus(status),
+		"detail":  detail,
+	})
+}
+
+func jsonStatus(status int) string {
+	return strconv.Itoa(status)
+}
+
+type userBody struct {
+	Schemas     []string `json:"schemas"`
+	ID          string   `json:"id"`
+	UserName    string   `json:"userName"`
+	DisplayName string   `json:"displayName"`
+	Active      bool     `json:"active"`
+}
+
+func userResource(user models.User) userBody {
+	return userBody{
+		Schemas:     []string{rules.UserSchema},
+		ID:          user.ID,
+		UserName:    user.UserName,
+		DisplayName: user.DisplayName,
+		Active:      user.Active,
+	}
+}
