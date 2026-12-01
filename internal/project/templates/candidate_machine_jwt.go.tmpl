@@ -1,0 +1,723 @@
+package machineauth
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Federated enrollment verifies an external OIDC workload token with the
+// standard library only. Only RS256, ES256 and EdDSA are accepted; "none" and
+// every HMAC algorithm are rejected before any key is looked up, and a key is
+// used only for the algorithm family it declares, so an attacker can neither
+// downgrade the algorithm nor confuse a public key with a shared secret.
+
+const (
+	maxTokenBytes     = 8192
+	maxJWKSBytes      = 1 << 20
+	maxJWKSKeys       = 64
+	maxIssuerCaches   = 256
+	maxTokenLifetime  = 24 * time.Hour
+	defaultJWKSTTL    = 10 * time.Minute
+	defaultRefetch    = 30 * time.Second
+	defaultMaxStale   = time.Hour
+	defaultFetchBurst = 120
+	defaultTenantBurst = 10
+	maxTenantBudgets  = 1024
+	fetchBudgetWindow = time.Minute
+	defaultLeeway     = 30 * time.Second
+	jtiMargin         = time.Minute
+	defaultFetchLimit = 5 * time.Second
+	minRSABits        = 2048
+)
+
+// Rejection reasons are stable identifiers for events and tests. They never
+// reach the caller: every rejection is the same invalid enrollment.
+const (
+	reasonMalformed     = "malformed"
+	reasonAlgorithm     = "bad_algorithm"
+	reasonIssuer        = "untrusted_issuer"
+	reasonKey           = "unknown_key"
+	reasonKeyFetch      = "key_unavailable"
+	reasonOverflow      = "trust_overflow"
+	reasonSignature     = "bad_signature"
+	reasonExpired       = "expired"
+	reasonNotYetValid   = "not_yet_valid"
+	reasonLifetime      = "lifetime_too_long"
+	reasonAudience      = "audience_mismatch"
+	reasonClaims        = "claims_mismatch"
+	reasonAmbiguous     = "ambiguous_trust"
+	reasonReplay        = "replayed"
+	reasonRevoked       = "trust_revoked"
+	reasonRole          = "unknown_role"
+	reasonInvalidKey    = "invalid_public_key"
+	reasonKeyInUse      = "public_key_in_use"
+	reasonUnsupportedID = "unsupported_principal"
+)
+
+// rejection carries the stable reason of a rejected exchange.
+type rejection struct {
+	reason string
+}
+
+func (r rejection) Error() string {
+	return "machine: federated enrollment rejected: " + r.reason
+}
+
+func reject(reason string) error {
+	return rejection{reason: reason}
+}
+
+// token is a parsed, not yet verified, external token.
+type token struct {
+	alg, kid   string
+	signing    string
+	signature  []byte
+	issuer     string
+	subject    string
+	jti        string
+	audiences  []string
+	claims     map[string]any
+	expires    time.Time
+	notBefore  time.Time
+	issuedAt   time.Time
+	hasNotBefore bool
+	hasIssuedAt  bool
+}
+
+type tokenHeader struct {
+	Alg  string   `json:"alg"`
+	Kid  string   `json:"kid"`
+	Crit []string `json:"crit"`
+}
+
+var allowedAlgs = map[string]bool{"RS256": true, "ES256": true, "EdDSA": true}
+
+// parseToken splits and decodes a compact JWS without trusting anything in
+// it. The signature is verified separately, after the issuer is known to be
+// trusted.
+func parseToken(raw string) (token, error) {
+	var tok token
+
+	if raw == "" || len(raw) > maxTokenBytes {
+		return tok, reject(reasonMalformed)
+	}
+
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return tok, reject(reasonMalformed)
+	}
+
+	decoder := base64.RawURLEncoding.Strict()
+
+	header, err := decoder.DecodeString(parts[0])
+	if err != nil {
+		return tok, reject(reasonMalformed)
+	}
+
+	payload, err := decoder.DecodeString(parts[1])
+	if err != nil {
+		return tok, reject(reasonMalformed)
+	}
+
+	tok.signature, err = decoder.DecodeString(parts[2])
+	if err != nil {
+		return tok, reject(reasonMalformed)
+	}
+
+	var head tokenHeader
+	if err := json.Unmarshal(header, &head); err != nil {
+		return tok, reject(reasonMalformed)
+	}
+
+	if !allowedAlgs[head.Alg] {
+		return tok, reject(reasonAlgorithm)
+	}
+
+	if len(head.Crit) != 0 || len(head.Kid) > 256 {
+		return tok, reject(reasonMalformed)
+	}
+
+	tok.alg, tok.kid = head.Alg, head.Kid
+	tok.signing = parts[0] + "." + parts[1]
+
+	return tok, tok.readClaims(payload)
+}
+
+func (t *token) readClaims(payload []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber()
+
+	if err := decoder.Decode(&t.claims); err != nil || t.claims == nil {
+		return reject(reasonMalformed)
+	}
+
+	t.issuer, _ = t.claims["iss"].(string)
+	t.subject, _ = t.claims["sub"].(string)
+	t.jti, _ = t.claims["jti"].(string)
+
+	if t.issuer == "" || len(t.issuer) > maxFederatedIssuer ||
+		len(t.subject) > 1024 || t.jti == "" || len(t.jti) > 256 {
+		return reject(reasonMalformed)
+	}
+
+	switch value := t.claims["aud"].(type) {
+	case string:
+		t.audiences = []string{value}
+	case []any:
+		for _, item := range value {
+			text, ok := item.(string)
+			if !ok {
+				return reject(reasonMalformed)
+			}
+
+			t.audiences = append(t.audiences, text)
+		}
+	}
+
+	if len(t.audiences) == 0 || len(t.audiences) > 16 {
+		return reject(reasonAudience)
+	}
+
+	var ok bool
+
+	if t.expires, ok = numericDate(t.claims["exp"]); !ok {
+		return reject(reasonMalformed)
+	}
+
+	t.notBefore, t.hasNotBefore = numericDate(t.claims["nbf"])
+	t.issuedAt, t.hasIssuedAt = numericDate(t.claims["iat"])
+
+	return nil
+}
+
+func numericDate(value any) (time.Time, bool) {
+	number, ok := value.(json.Number)
+	if !ok {
+		return time.Time{}, false
+	}
+
+	seconds, err := number.Float64()
+	if err != nil || seconds < 0 || seconds > 1<<40 {
+		return time.Time{}, false
+	}
+
+	whole := int64(seconds)
+
+	return time.Unix(whole, int64((seconds-float64(whole))*1e9)), true
+}
+
+// checkTime applies expiry, not-before and issued-at with a small leeway.
+func (t token) checkTime(now time.Time, leeway time.Duration) error {
+	if now.After(t.expires.Add(leeway)) {
+		return reject(reasonExpired)
+	}
+
+	if t.hasNotBefore && t.notBefore.After(now.Add(leeway)) ||
+		t.hasIssuedAt && t.issuedAt.After(now.Add(leeway)) {
+		return reject(reasonNotYetValid)
+	}
+
+	if t.expires.Sub(now) > maxTokenLifetime {
+		return reject(reasonLifetime)
+	}
+
+	return nil
+}
+
+// verify checks the signature against a key of the token's algorithm family.
+func (t token) verify(key crypto.PublicKey) bool {
+	switch t.alg {
+	case "RS256":
+		public, ok := key.(*rsa.PublicKey)
+		if !ok || public.N.BitLen() < minRSABits {
+			return false
+		}
+
+		sum := sha256.Sum256([]byte(t.signing))
+
+		return rsa.VerifyPKCS1v15(public, crypto.SHA256, sum[:], t.signature) ==
+			nil
+	case "ES256":
+		public, ok := key.(*ecdsa.PublicKey)
+		if !ok || public.Curve != elliptic.P256() || len(t.signature) != 64 {
+			return false
+		}
+
+		sum := sha256.Sum256([]byte(t.signing))
+
+		return ecdsa.Verify(
+			public,
+			sum[:],
+			new(big.Int).SetBytes(t.signature[:32]),
+			new(big.Int).SetBytes(t.signature[32:]),
+		)
+	case "EdDSA":
+		public, ok := key.(ed25519.PublicKey)
+
+		return ok && len(public) == ed25519.PublicKeySize &&
+			ed25519.Verify(public, []byte(t.signing), t.signature)
+	}
+
+	return false
+}
+
+// matchPattern is an exact match, or a prefix match when the pattern ends in
+// an asterisk.
+func matchPattern(pattern, value string) bool {
+	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+		return strings.HasPrefix(value, prefix)
+	}
+
+	return pattern == value
+}
+
+// jwk is one JSON Web Key; only the fields signature keys use are read.
+type jwk struct {
+	Kty string `json:"kty"`
+	Kid string `json:"kid"`
+	Use string `json:"use"`
+	Alg string `json:"alg"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+	Crv string `json:"crv"`
+	X   string `json:"x"`
+	Y   string `json:"y"`
+}
+
+// signingKey is a parsed key with the one algorithm it may verify.
+type signingKey struct {
+	kid string
+	alg string
+	key crypto.PublicKey
+}
+
+func (k jwk) parse() (signingKey, bool) {
+	decoder := base64.RawURLEncoding
+
+	if k.Use != "" && k.Use != "sig" {
+		return signingKey{}, false
+	}
+
+	parsed := signingKey{kid: k.Kid}
+
+	switch k.Kty {
+	case "RSA":
+		modulus, err := decoder.DecodeString(k.N)
+		exponent, exponentErr := decoder.DecodeString(k.E)
+
+		if err != nil || exponentErr != nil || len(exponent) == 0 ||
+			len(exponent) > 4 {
+			return signingKey{}, false
+		}
+
+		public := &rsa.PublicKey{
+			N: new(big.Int).SetBytes(modulus),
+			E: int(new(big.Int).SetBytes(exponent).Int64()),
+		}
+		if public.N.BitLen() < minRSABits || public.E < 3 {
+			return signingKey{}, false
+		}
+
+		parsed.alg, parsed.key = "RS256", public
+	case "EC":
+		x, err := decoder.DecodeString(k.X)
+		y, yErr := decoder.DecodeString(k.Y)
+
+		if k.Crv != "P-256" || err != nil || yErr != nil ||
+			len(x) != 32 || len(y) != 32 {
+			return signingKey{}, false
+		}
+
+		public := &ecdsa.PublicKey{
+			Curve: elliptic.P256(),
+			X:     new(big.Int).SetBytes(x),
+			Y:     new(big.Int).SetBytes(y),
+		}
+		if !public.Curve.IsOnCurve(public.X, public.Y) {
+			return signingKey{}, false
+		}
+
+		parsed.alg, parsed.key = "ES256", public
+	case "OKP":
+		x, err := decoder.DecodeString(k.X)
+		if k.Crv != "Ed25519" || err != nil || len(x) != ed25519.PublicKeySize {
+			return signingKey{}, false
+		}
+
+		parsed.alg, parsed.key = "EdDSA", ed25519.PublicKey(x)
+	default:
+		return signingKey{}, false
+	}
+
+	if k.Alg != "" && k.Alg != parsed.alg {
+		return signingKey{}, false
+	}
+
+	return parsed, true
+}
+
+// jwksCache fetches and caches the signing keys of trusted issuers. Only an
+// issuer that a tenant registered is ever fetched, so an unauthenticated
+// caller cannot make the server contact an address of its choosing. Fetches
+// of one issuer are serialized and spaced by the refetch interval, so a
+// stream of tokens with unknown key ids cannot amplify into fetches. A
+// separate budget bounds the fetches of all issuers together, so many
+// registered issuers (or the eviction of a per-issuer record) cannot raise
+// the total rate. Each tenant also has its own share of that budget, so one
+// tenant registering many issuers cannot use up the fetches of the others.
+// A cached key set is never used longer than ttl plus maxStale after its last
+// successful fetch, whether or not the issuer is reachable.
+type jwksCache struct {
+	client   *http.Client
+	clock    func() time.Time
+	ttl      time.Duration
+	refetch  time.Duration
+	maxStale time.Duration
+	burst    int
+
+	// tenantBurst is one tenant's share of burst per minute.
+	tenantBurst int
+
+	mutex    sync.Mutex
+	entries  map[string]*jwksEntry
+	fetches  []time.Time
+	byTenant map[string][]time.Time
+}
+
+type jwksEntry struct {
+	mutex     sync.Mutex
+	keys      []signingKey
+	fetched   time.Time
+	attempted time.Time
+	used      time.Time
+}
+
+func newJWKSCache() *jwksCache {
+	return &jwksCache{
+		client:  guardedClient(),
+		clock:   time.Now,
+		ttl:     defaultJWKSTTL,
+		refetch: defaultRefetch,
+		entries: map[string]*jwksEntry{},
+
+		maxStale: defaultMaxStale,
+		burst:    defaultFetchBurst,
+
+		tenantBurst: defaultTenantBurst,
+		byTenant:    map[string][]time.Time{},
+	}
+}
+
+// recent drops the fetches that left the budget window.
+func recent(times []time.Time, now time.Time) []time.Time {
+	kept := times[:0]
+
+	for _, at := range times {
+		if now.Sub(at) < fetchBudgetWindow {
+			kept = append(kept, at)
+		}
+	}
+
+	return kept
+}
+
+// allowFetch spends one unit of the shared fetch budget and of the share of
+// the tenant whose entry the token matched. Both must have room.
+func (c *jwksCache) allowFetch(now time.Time, tenant string) bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	c.fetches = recent(c.fetches, now)
+	share := recent(c.byTenant[tenant], now)
+
+	if len(c.fetches) >= c.burst || len(share) >= c.tenantBurst {
+		c.byTenant[tenant] = share
+
+		return false
+	}
+
+	if _, known := c.byTenant[tenant]; !known &&
+		len(c.byTenant) >= maxTenantBudgets {
+		for name, times := range c.byTenant {
+			if len(recent(times, now)) == 0 {
+				delete(c.byTenant, name)
+			}
+		}
+
+		if len(c.byTenant) >= maxTenantBudgets {
+			return false
+		}
+	}
+
+	c.fetches = append(c.fetches, now)
+	c.byTenant[tenant] = append(share, now)
+
+	return true
+}
+
+func (c *jwksCache) entry(issuer string) *jwksEntry {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if existing, ok := c.entries[issuer]; ok {
+		existing.used = c.clock()
+
+		return existing
+	}
+
+	if len(c.entries) >= maxIssuerCaches {
+		oldest, when := "", time.Time{}
+
+		for name, candidate := range c.entries {
+			if oldest == "" || candidate.used.Before(when) {
+				oldest, when = name, candidate.used
+			}
+		}
+
+		delete(c.entries, oldest)
+	}
+
+	created := &jwksEntry{used: c.clock()}
+	c.entries[issuer] = created
+
+	return created
+}
+
+func (e *jwksEntry) find(kid, alg string) (crypto.PublicKey, bool) {
+	var match crypto.PublicKey
+
+	count := 0
+
+	for _, key := range e.keys {
+		if key.alg != alg || kid != "" && key.kid != kid {
+			continue
+		}
+
+		match = key.key
+		count++
+	}
+
+	// A token without a key id is accepted only when exactly one key fits.
+	return match, count == 1
+}
+
+// usable returns the key of a set whose age is still within ttl plus
+// maxStale. It is what a refresh that cannot happen falls back to.
+func (c *jwksCache) usable(
+	entry *jwksEntry,
+	now time.Time,
+	kid, alg string,
+) (crypto.PublicKey, bool) {
+	if entry.fetched.IsZero() || now.Sub(entry.fetched) >= c.ttl+c.maxStale {
+		return nil, false
+	}
+
+	return entry.find(kid, alg)
+}
+
+// key returns the verification key for a token of a trusted issuer.
+func (c *jwksCache) key(
+	ctx context.Context,
+	issuer, kid, alg, tenant string,
+) (crypto.PublicKey, error) {
+	entry := c.entry(issuer)
+
+	entry.mutex.Lock()
+	defer entry.mutex.Unlock()
+
+	now := c.clock()
+
+	if key, ok := entry.find(kid, alg); ok && now.Sub(entry.fetched) < c.ttl {
+		return key, nil
+	}
+
+	// A refresh is allowed once per interval whatever triggers it, success
+	// or failure alike.
+	if !entry.attempted.IsZero() && now.Sub(entry.attempted) < c.refetch {
+		if key, ok := c.usable(entry, now, kid, alg); ok {
+			return key, nil
+		}
+
+		return nil, reject(reasonKey)
+	}
+
+	if !c.allowFetch(now, tenant) {
+		if key, ok := c.usable(entry, now, kid, alg); ok {
+			return key, nil
+		}
+
+		return nil, reject(reasonKeyFetch)
+	}
+
+	entry.attempted = now
+
+	keys, err := c.fetch(ctx, issuer)
+	if err != nil {
+		if key, ok := c.usable(entry, now, kid, alg); ok {
+			return key, nil
+		}
+
+		return nil, reject(reasonKeyFetch)
+	}
+
+	entry.keys, entry.fetched = keys, now
+
+	key, ok := entry.find(kid, alg)
+	if !ok {
+		return nil, reject(reasonKey)
+	}
+
+	return key, nil
+}
+
+// fetch reads the issuer's discovery document and its key set. Both must be
+// https, the document must name the same issuer, and redirects are refused.
+func (c *jwksCache) fetch(
+	ctx context.Context,
+	issuer string,
+) ([]signingKey, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultFetchLimit)
+	defer cancel()
+
+	var document struct {
+		Issuer  string `json:"issuer"`
+		JWKSURI string `json:"jwks_uri"`
+	}
+
+	if err := c.get(
+		ctx,
+		strings.TrimSuffix(issuer, "/")+"/.well-known/openid-configuration",
+		&document,
+	); err != nil {
+		return nil, err
+	}
+
+	if document.Issuer != issuer {
+		return nil, errors.New("discovery names another issuer")
+	}
+
+	target, err := url.Parse(document.JWKSURI)
+	if err != nil || target.Scheme != "https" || target.Host == "" ||
+		target.User != nil {
+		return nil, errors.New("discovery names an invalid jwks_uri")
+	}
+
+	var set struct {
+		Keys []jwk `json:"keys"`
+	}
+
+	if err := c.get(ctx, document.JWKSURI, &set); err != nil {
+		return nil, err
+	}
+
+	if len(set.Keys) > maxJWKSKeys {
+		return nil, errors.New("key set too large")
+	}
+
+	var keys []signingKey
+
+	for _, candidate := range set.Keys {
+		if parsed, ok := candidate.parse(); ok {
+			keys = append(keys, parsed)
+		}
+	}
+
+	return keys, nil
+}
+
+func (c *jwksCache) get(ctx context.Context, target string, out any) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return err
+	}
+
+	request.Header.Set("Accept", "application/json")
+
+	response, err := c.client.Do(request)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		_ = response.Body.Close()
+	}()
+
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", response.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxJWKSBytes+1))
+	if err != nil || len(body) > maxJWKSBytes {
+		return errors.New("response too large")
+	}
+
+	return json.Unmarshal(body, out)
+}
+
+// guardedClient never follows redirects and refuses to connect to loopback,
+// private, link-local, carrier-grade NAT or unspecified addresses. The check
+// runs on the address actually dialed, so DNS rebinding cannot bypass it.
+func guardedClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout: defaultFetchLimit,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil || blockedAddress(net.ParseIP(host)) {
+				return errors.New("address is not allowed")
+			}
+
+			return nil
+		},
+	}
+
+	return &http.Client{
+		Timeout: defaultFetchLimit,
+		Transport: &http.Transport{
+			DialContext:         dialer.DialContext,
+			TLSHandshakeTimeout: defaultFetchLimit,
+			MaxIdleConns:        8,
+			IdleConnTimeout:     time.Minute,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+var carrierGradeNAT = &net.IPNet{
+	IP:   net.IPv4(100, 64, 0, 0),
+	Mask: net.CIDRMask(10, 32),
+}
+
+func blockedAddress(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+
+	if mapped := ip.To4(); mapped != nil {
+		ip = mapped
+	}
+
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || carrierGradeNAT.Contains(ip)
+}

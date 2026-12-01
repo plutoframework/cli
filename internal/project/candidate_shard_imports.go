@@ -164,6 +164,13 @@ func candidateImportCatalog(m Manifest) []candidateImport {
 		)
 	}
 
+	if m.hasTrustOperations() {
+		catalog = append(
+			catalog,
+			candidateImport{name: "scope", path: module + "/internal/scope"},
+		)
+	}
+
 	if m.AuthEventsOn() {
 		if operation, ok := m.Operation(m.Auth.Events.Operation); ok {
 			catalog = append(

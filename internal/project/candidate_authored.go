@@ -88,6 +88,12 @@ type authoredOp struct {
 	// receives the scope.Execution of one enumerated tenant.
 	EachTenant bool
 	Job        tenantJobView
+
+	// Trust is the kind of a generated trust administration body, with the
+	// federated principal it administers and its output model.
+	Trust       string
+	TrustOwner  string
+	TrustOutput string
 }
 
 // tenantJobView carries the declared limits of one tenant job into its
@@ -143,6 +149,13 @@ func authoredView(m Manifest, operation Operation) (authoredOp, error) {
 
 	if key := m.pathKey(operation); key != "" && operation.isPathOperation() {
 		view.PathKey = pathGoName(key)
+	}
+
+	if operation.isTrust() {
+		view.Trust = operation.Trust
+		view.TrustOwner = operation.Principal
+		view.TrustOutput = modelName(operation.Output)
+		view.Transactional = true
 	}
 
 	if operation.Scope == ScopeEachTenant {
@@ -375,6 +388,15 @@ func candidateAuthoredManaged(m Manifest) (map[string][]byte, error) {
 
 			files[base+suffix] = source
 		}
+
+		if operation.isTrust() {
+			source, err := render("candidate_trust_logic.go", opData)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", operation.logicFile(), err)
+			}
+
+			files[operation.logicFile()] = source
+		}
 	}
 
 	if m.hasEachTenant() {
@@ -421,13 +443,15 @@ func candidateAuthoredScaffold(
 	data := dataFor(m, operation.Endpoint())
 	data.Authored = view
 
-	source, err := render("candidate_logic_scaffold.go", data)
-	if err != nil {
-		return nil, err
-	}
+	// A trust body is generated with the managed files, not scaffolded.
+	if !operation.isTrust() {
+		source, err := render("candidate_logic_scaffold.go", data)
+		if err != nil {
+			return nil, err
+		}
 
-	files[rolesLogicDir+operation.Group+"/"+
-		lowerAction(operation.Action)+".go"] = source
+		files[operation.logicFile()] = source
+	}
 
 	for _, other := range m.Operations {
 		if other.Body != BodyAuthored || other.Group != operation.Group {

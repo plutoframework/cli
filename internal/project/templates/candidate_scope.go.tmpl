@@ -19,6 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+{{- if .HasFederated}}
+	"strings"
+{{- end}}
 {{- if .HasProvision}}
 	"sync"
 {{- end}}
@@ -141,6 +144,12 @@ type Tx struct {
 	scopeTenant  Tenant
 	scopeSubject string
 	scopeJobs    *jobspostgres.Store
+{{- if .HasFederated}}
+
+	// scopeResource is the gate resource of the operation that opened the
+	// transaction; generated trust methods check it.
+	scopeResource string
+{{- end}}
 }
 
 // Tenant is the verified tenant this transaction is bound to.
@@ -203,7 +212,11 @@ func (d DB) within(
 				mode,
 				Tenant{scopeTenant: tenant},
 				e.scopeExecution.SubjectID(),
+{{- if .HasFederated}}
+				inResource(e.scopeResource, run),
+{{- else}}
 				run,
+{{- end}}
 			)
 		},
 	)
@@ -586,6 +599,168 @@ func machineState(err error) error {
 
 	return err
 }
+{{- if .HasFederated}}
+
+// ErrTrustForbidden rejects a trust method called outside an operation on
+// the principal's declared admin resource. Validation requires every
+// operation on that resource to require the declared admin permission, and
+// the gate of the operation has already checked it before a Tx exists.
+var ErrTrustForbidden = fmt.Errorf(
+	"%w: trust administration is bound to its admin resource",
+	commonDomain.ErrForbidden,
+)
+
+// inResource records the gate resource of the executing operation in the
+// transaction. Only generated code sets it, from the generated workflow.
+func inResource(
+	resource string,
+	run func(context.Context, Tx) error,
+) func(context.Context, Tx) error {
+	name, _, _ := strings.Cut(resource, ":")
+
+	return func(ctx context.Context, tx Tx) error {
+		tx.scopeResource = name
+
+		return run(ctx, tx)
+	}
+}
+
+// trustAllowed reports whether this transaction belongs to an operation on
+// the principal's admin resource.
+func (t Tx) trustAllowed(principal string) bool {
+	return machinestore.TrustAdminAllowed(principal, t.scopeResource)
+}
+
+// TrustInput is a federated trust entry to create. An empty Audience takes
+// the declared default; Subject and Claims are the match rules, exact or with
+// a trailing asterisk as prefix.
+type TrustInput struct {
+	Issuer   string
+	Audience string
+	Subject  string
+	Claims   map[string]string
+	Role     string
+}
+
+// TrustEntry is a stored federated trust entry of one tenant.
+type TrustEntry struct {
+	ID        string
+	Issuer    string
+	Audience  string
+	Subject   string
+	Claims    map[string]string
+	Role      string
+	CreatedAt time.Time
+}
+
+func trustEntry(entry machinestore.TrustEntry) TrustEntry {
+	return TrustEntry{
+		ID:        entry.ID,
+		Issuer:    entry.Issuer,
+		Audience:  entry.Audience,
+		Subject:   entry.Subject,
+		Claims:    entry.Claims,
+		Role:      entry.Role,
+		CreatedAt: entry.CreatedAt,
+	}
+}
+
+// trustError maps a rejected trust entry to invalid input and an unknown
+// entry to not found, so a caller cannot tell another tenant's entry from a
+// missing one.
+func trustError(err error) error {
+	switch {
+	case errors.Is(err, machinestore.ErrInvalidTrust):
+		return fmt.Errorf("%w: %w", commonDomain.ErrInvalidInput, err)
+	case errors.Is(err, machinestore.ErrTrustNotFound):
+		return commonDomain.ErrNotFound
+	}
+
+	return err
+}
+
+// CreateTrust stores a federated trust entry for this transaction's tenant:
+// workloads of the issuer whose token satisfies the rules may enroll as a
+// machine of this tenant with the role. The tenant is the transaction's,
+// never an argument.
+func (t Tx) CreateTrust(
+	ctx context.Context,
+	principal string,
+	input TrustInput,
+) (TrustEntry, error) {
+	if t.scopeTx == nil || t.scopeTenant.scopeTenant == "" {
+		return TrustEntry{}, ErrNoTenant
+	}
+
+	if !t.trustAllowed(principal) {
+		return TrustEntry{}, ErrTrustForbidden
+	}
+
+	entry, err := machinestore.CreateTrust(
+		ctx,
+		t.scopeTx,
+		t.scopeTenant.scopeTenant,
+		principal,
+		machinestore.TrustInput(input),
+	)
+
+	return trustEntry(entry), trustError(err)
+}
+
+// ListTrusts lists the federated trust entries of this transaction's tenant.
+func (t Tx) ListTrusts(
+	ctx context.Context,
+	principal string,
+) ([]TrustEntry, error) {
+	if t.scopeTx == nil || t.scopeTenant.scopeTenant == "" {
+		return nil, ErrNoTenant
+	}
+
+	if !t.trustAllowed(principal) {
+		return nil, ErrTrustForbidden
+	}
+
+	stored, err := machinestore.ListTrusts(
+		ctx,
+		t.scopeTx,
+		t.scopeTenant.scopeTenant,
+		principal,
+	)
+	if err != nil {
+		return nil, trustError(err)
+	}
+
+	entries := make([]TrustEntry, 0, len(stored))
+	for _, entry := range stored {
+		entries = append(entries, trustEntry(entry))
+	}
+
+	return entries, nil
+}
+
+// DeleteTrust removes a federated trust entry of this transaction's tenant.
+// The next exchange that relied on it is rejected at once.
+func (t Tx) DeleteTrust(
+	ctx context.Context,
+	principal, id string,
+) error {
+	if t.scopeTx == nil || t.scopeTenant.scopeTenant == "" {
+		return ErrNoTenant
+	}
+
+	if !t.trustAllowed(principal) {
+		return ErrTrustForbidden
+	}
+
+	return trustError(machinestore.DeleteTrust(
+		ctx,
+		t.scopeTx,
+		t.scopeTenant.scopeTenant,
+		principal,
+		id,
+	))
+}
+{{- end}}
 {{end}}{{- if .Manifest.DeviceOn}}
 
 // Actor describes who is acting for an Execution: the owner interactively, or
