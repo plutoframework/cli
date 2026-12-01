@@ -349,6 +349,77 @@ Credential columns are generated-only:
   gains a generated `ExecuteMachine` entry used only by enrollment; the
   `RecordAuthEvent` body must therefore accept that kind.
 
+### Federated enrollment
+
+A machine principal may let a workload enroll with an external OIDC token
+instead of a single-use token. The workload still presents its own ed25519
+key; the result is the same key-bound enrollment. Declare it on the principal:
+
+```toml
+[principals.federated]
+audience = "https://gateways.example.com"  # default audience of an entry
+issuers = ["https://token.actions.githubusercontent.com"]  # optional allowlist
+roles = ["viewer"]                         # declared [[roles]] an entry may assign
+role_column = "role"                       # nullable text column of the machine table
+admin_permission = "gateways.manage"       # gates trust administration
+admin_resource = "gateways.trust"          # gate resource of the trust operations
+```
+
+- Validated before generation: the audience is required, every issuer is an
+  absolute `https` URL without credentials, query or fragment, every role is a
+  declared `[[roles]]` id, the principal is tenant scoped and has its
+  `scope = "enroll"` operation, and a declared role grants `admin_permission`.
+  Without the declaration the output is unchanged (digest-tested).
+- The enroll operation serves both credentials: a `plt_enr_` token is redeemed
+  as before; anything else is an external token in the `token` field. The
+  shared attempt limiter counts both.
+- Entries live in the generated, forced-RLS `pluto_machine_trust` table
+  (migration `102_machine_federation.sql`): issuer, audience, subject rule,
+  optional claim rules and the role to assign. A rule is an exact match or,
+  with a trailing `*`, a prefix match; a rule matching everything is refused.
+- Three generated operations administer entries; the bodies are generated, so
+  authored code never touches the table. Declare one each with
+  `trust = "create"`, `"list"` and `"delete"`: `body = "authored"` (the
+  protected gate), `principal = "<federated id>"`, `permission =
+  admin_permission`, `resource = admin_resource`, `resource_policy =
+  "tenant"`, `response = "object"`, no scope, auth, ports, query, path,
+  collection or rate limit. Create and delete are writes with `idempotency =
+  "exempt"` and a `replay_reason`; list is a read with `idempotency = "none"`.
+  Models have fixed fields (`trustShapes`): create takes `issuer`, `audience`,
+  `subject`, `role`, `claims` and returns those plus `id`; list returns
+  `entries`; delete takes and returns `id`. Only trust operations may sit on
+  `admin_resource`; elsewhere the transaction's trust methods return
+  `scope.ErrTrustForbidden`. Enrollment creates the machine row, so its other
+  columns need defaults; authored SQL may not name `role_column` (ARCH612).
+- An entry's audience is bound to its tenant: the named audience (or the
+  default), `:` and the query-escaped tenant id, as the list operation returns
+  it. The issuer puts it in `aud`, so no other tenant's entry can capture it.
+- Enrollment reads the entries of the token's issuer through a lookup view and
+  policy keyed to a transaction-local issuer setting, before any tenant is
+  known, narrowed in SQL to the token's audiences (over 200 matches fails closed
+  as `trust_overflow`). A token must be admitted by the entries of exactly one
+  tenant and one role; one naming two admitting tenants is refused. Then, in one
+  transaction of that tenant, the entry is re-read under a share lock (an entry
+  deleted a moment ago is never honored), the token id (`jti`, required) is
+  consumed so a replay is refused on every replica and tenant, and the
+  active machine is inserted with the entry's role. Entries are never cached.
+- The token is verified with the standard library: the algorithm must be RS256,
+  ES256 or EdDSA (`none` and HMAC are refused), the key must be of that family,
+  `exp` is required and at most 24 hours ahead, `nbf` and `iat` may not be in the
+  future (30 seconds of leeway) and the audience must equal the entry's. Signing
+  keys come from the issuer's `/.well-known/openid-configuration` and its
+  `jwks_uri`, fetched only for issuers a tenant registered, never through a
+  redirect or to a loopback, private or link-local address, and cached. A new
+  `kid` triggers a refetch, at most once per interval per issuer and within a
+  shared per-minute budget with per-tenant shares, so unknown key ids cannot
+  amplify. A key set serves at most an hour past its TTL.
+- Every attempt emits one `machine_federated_enroll` event with the outcome
+  (`enrolled`/`rejected`), a stable reason, the issuer, subject, key id, trust
+  entry, tenant, machine id and a token id hash prefix. It is logged and
+  observable through `runtime.Federation().Configure`; the token, signature
+  and public key are never recorded. A success is also recorded through
+  `[auth.events]` as `machine_enroll`. Every refusal is `401 invalid_enrollment`.
+
 Machine operations take three response shapes. `response = "object"` (a read
 with query parameters, or a write with a JSON input) as above. `response =
 "page"` with `collection = true` and an `item` model is a signed paginated read:

@@ -330,6 +330,7 @@ var candidateSharedNames = []string{
 	"adapters",
 	"machineVerifier",
 	"machineEnroller",
+	"trustDB",
 }
 
 // candidateSharedUsage reports which shared dependencies any group uses.
@@ -596,6 +597,10 @@ func writeAuthoredOperation(
 
 			break
 		}
+	}
+
+	if operation.isTrust() {
+		ports.WriteString("\t\t\tTxDB: trustDB,\n")
 	}
 
 	fmt.Fprintf(

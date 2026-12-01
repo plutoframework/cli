@@ -22,6 +22,13 @@ func candidateRuntime(m Manifest) ([]byte, error) {
 		return nil, err
 	}
 
+	// The federated enroller is always composed: the runtime exposes it
+	// through Federation() whether or not a group wiring names it.
+	federated := m.HasMachine() && m.HasFederated()
+	if federated {
+		shared["machineEnroller"] = true
+	}
+
 	authoredGroups := map[string]bool{}
 
 	for _, operation := range m.Operations {
@@ -54,8 +61,13 @@ type CandidateRuntime struct {
 	candidateRuntimeHandler http.Handler
 	candidateRuntimePool    *pgxpool.Pool
 	candidateRuntimeLogger  *slog.Logger
-}
+`,
+	)
 
+	source.WriteString(federationField(m) + "}\n" + federationAccessor(m))
+
+	source.WriteString(
+		`
 // candidateBuild is what the constructor hands every group builder: the
 // shared dependencies, composed once. A group shard never constructs its
 // own pool, policy or authentication.
@@ -80,8 +92,16 @@ type candidateBuild struct {
 		source.WriteString("\tmachineVerifier *machineauth.Verifier\n")
 	}
 
-	if shared["machineEnroller"] {
+	if federated {
+		source.WriteString(
+			"\tmachineEnroller *machineauth.FederatedEnroller\n",
+		)
+	} else if shared["machineEnroller"] {
 		source.WriteString("\tmachineEnroller *machineauth.Enroller\n")
+	}
+
+	if shared["trustDB"] {
+		source.WriteString("\ttrustDB scope.DB\n")
 	}
 
 	source.WriteString("}\n\n")
@@ -223,10 +243,21 @@ func NewCandidateRuntime(
 		)
 	}
 
-	if shared["machineEnroller"] {
+	if federated {
+		source.WriteString(
+			`
+	machineEnroller := machineauth.NewFederatedEnroller(pool, logger)
+	runtime.candidateRuntimeFederation = machineEnroller
+`,
+		)
+	} else if shared["machineEnroller"] {
 		source.WriteString(
 			"\n\tmachineEnroller := machineauth.NewEnroller(pool)\n",
 		)
+	}
+
+	if shared["trustDB"] {
+		source.WriteString("\n\ttrustDB := scope.NewDB(pool)\n")
 	}
 
 	if len(groups) > 0 {
