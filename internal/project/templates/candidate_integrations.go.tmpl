@@ -5,6 +5,9 @@ import (
 	"net/http"
 
 	"github.com/plutoframework/pluto-auth/methods/password"
+{{- if .Manifest.TenantOIDCOn}}
+	"github.com/plutoframework/pluto-auth/methods/oidc"
+{{- end}}
 )
 
 // Integrations are the application-owned delivery and abuse controls required
@@ -19,6 +22,12 @@ type Integrations struct {
 	Ingress       func(http.Handler) http.Handler
 	Policy        password.PasswordPolicy
 	DeliveryError func(context.Context, error)
+{{- if .Manifest.TenantOIDCOn}}
+
+	// TenantOIDC supplies the authored half of per-tenant OIDC and the
+	// SSO-required password gate declared by [auth.tenant_oidc].
+	TenantOIDC TenantOIDC
+{{- end}}
 }
 
 // Shared lists managed capabilities an authored integration may compose. The
@@ -26,3 +35,52 @@ type Integrations struct {
 type Shared struct {
 	Limiter password.AttemptLimiter
 }
+{{- if .Manifest.TenantOIDCOn}}
+
+// TenantOIDC is the authored half of per-tenant OIDC providers and the
+// SSO-required password sign-in gate. Every field is application code: the
+// managed runtime never derives a tenant, a membership or an exemption from
+// request input, and startup fails until the required fields are set. This
+// package cannot reach sessions, stores or identities.
+type TenantOIDC struct {
+
+	// TenantKey resolves the tenant of a sign-in begin or callback request
+	// and of every administration request from trusted application state,
+	// such as a verified Host mapped by the application. Never read it from a
+	// query string, form field, body or free header. Begin and callback must
+	// resolve to the same key.
+	TenantKey func(*http.Request) (string, error)
+
+	// RedirectURL returns the exact registered HTTPS callback of a tenant. It
+	// must not depend on browser input.
+	RedirectURL func(tenantKey string) string
+
+	// TenantID maps a tenant key to the application tenant the membership and
+	// RBAC checks use. An administrator must hold the declared permission in
+	// exactly this tenant before its provider or policy can change.
+	TenantID func(ctx context.Context, tenantKey string) (string, error)
+
+	// Membership lists the tenant keys of a verified subject. The SSO gate
+	// calls it before sign-in and again under the issuance transaction, so it
+	// must be fast and must not call back into the auth store. An error
+	// denies sign-in (fail closed).
+	Membership password.TenantMembership
+
+	// Exempt is the optional break-glass predicate: true keeps password
+	// sign-in for a subject in an SSO-required tenant. With nil no subject
+	// is exempt. It must be narrow, fast and must not panic.
+	Exempt password.SSOExemption
+
+	// PasswordEvents receives password.Event audit records, including each
+	// allowed break-glass sign-in. It is required so an exemption can never
+	// be used without an audit record.
+	PasswordEvents password.EventSink
+
+	// AdminEvents receives the oidc.Event of every provider and policy change.
+	AdminEvents oidc.EventSink
+
+	// HTTPClient is the optional outbound client for provider discovery and
+	// token exchange, for example one with a private CA or an egress proxy.
+	HTTPClient *http.Client
+}
+{{- end}}

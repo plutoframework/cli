@@ -342,6 +342,17 @@ func candidateManaged(m Manifest) (map[string][]byte, error) {
 		}
 	}
 
+	if m.TenantOIDCOn() {
+		for path, name := range candidateTenantOIDCLayout() {
+			source, err := render(name, dataFor(m, Endpoint{}))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", path, err)
+			}
+
+			files[path] = source
+		}
+	}
+
 	adapterFiles, err := candidateAdapterFiles(m)
 	if err != nil {
 		return nil, err
@@ -459,5 +470,16 @@ func candidateDeviceLayout() map[string]string {
 		"internal/access/delegation_gen.go":    "candidate_delegation.go",
 		"internal/paths/device.go":             "device_paths.go",
 		"db/migrations/090_device_grants.sql":  "device_schema.sql",
+	}
+}
+
+// candidateTenantOIDCLayout lists the managed files of declared per-tenant
+// OIDC ([auth.tenant_oidc]); see manifest_tenantoidc.go. The provider and
+// policy migrations are proposed, not managed.
+func candidateTenantOIDCLayout() map[string]string {
+	return map[string]string{
+		"internal/app/candidate_tenantoidc_gen.go": "candidate_tenantoidc.go",
+		"internal/paths/tenantoidc.go":             "tenantoidc_paths.go",
+		"internal/config/tenantoidc.go":            "tenantoidc_config.go",
 	}
 }

@@ -1,0 +1,80 @@
+package config
+
+import (
+	"encoding/base64"
+	"fmt"
+	"strconv"
+)
+
+// TenantOIDC holds the process-level secrets of per-tenant OIDC. Provider
+// records (issuer, client ID, sealed client secret, allowed domains) live in
+// the database and are managed through the RBAC-gated administration
+// operations; only the keys that protect them are configured here. The
+// runtime refuses to start without both keys.
+type TenantOIDC struct {
+
+	// AllowEnrollment lets a verified provider identity create its own
+	// account on first sign-in. It never grants tenant membership.
+	AllowEnrollment bool
+
+	// TransactionKey encrypts pending sign-in transactions (32 bytes).
+	TransactionKey []byte
+
+	// SecretKeyID names the active key of the sealed client secrets.
+	SecretKeyID uint32
+
+	// SecretKey seals provider client secrets at rest (32 bytes).
+	SecretKey []byte
+}
+
+func loadTenantOIDC(lookup func(string) (string, bool)) (TenantOIDC, error) {
+	var cfg TenantOIDC
+
+	if value, ok := lookup(Prefix + "TENANT_OIDC_ALLOW_ENROLLMENT"); ok {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return TenantOIDC{}, fmt.Errorf(
+				"TENANT_OIDC_ALLOW_ENROLLMENT must be boolean")
+		}
+
+		cfg.AllowEnrollment = parsed
+	}
+
+	for _, setting := range []struct {
+		name   string
+		target *[]byte
+	}{
+		{"TENANT_OIDC_TRANSACTION_KEY", &cfg.TransactionKey},
+		{"TENANT_OIDC_SECRET_KEY", &cfg.SecretKey},
+	} {
+		encoded, ok := lookup(Prefix + setting.name)
+		if !ok || encoded == "" {
+
+			// Absent keys are refused when the runtime composes per-tenant
+			// OIDC, so loading configuration alone never needs them.
+			continue
+		}
+
+		key, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || len(key) != 32 {
+			return TenantOIDC{}, fmt.Errorf(
+				"%s must encode 32 bytes", setting.name)
+		}
+
+		*setting.target = key
+	}
+
+	cfg.SecretKeyID = 1
+
+	if value, ok := lookup(Prefix + "TENANT_OIDC_SECRET_KEY_ID"); ok {
+		parsed, err := strconv.ParseUint(value, 10, 32)
+		if err != nil || parsed == 0 {
+			return TenantOIDC{}, fmt.Errorf(
+				"TENANT_OIDC_SECRET_KEY_ID must be a positive integer")
+		}
+
+		cfg.SecretKeyID = uint32(parsed)
+	}
+
+	return cfg, nil
+}

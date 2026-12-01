@@ -78,3 +78,23 @@ gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 `
+
+// addTenantOIDCEnvironment documents the process-level keys of declared
+// per-tenant OIDC. Provider records are configured through the administration
+// operations and stored sealed in the database, never in the environment.
+func addTenantOIDCEnvironment(m Manifest, files map[string][]byte) {
+	if !m.TenantOIDCOn() {
+		return
+	}
+
+	files[".env.example"] = []byte(
+		string(files[".env.example"]) + strings.ReplaceAll(`
+# Per-tenant OIDC ([auth.tenant_oidc]): both keys are required at startup and
+# come from a secret manager. Providers are managed through /sso/provider.
+# APP_TENANT_OIDC_TRANSACTION_KEY= (base64-encoded random 32 bytes)
+# APP_TENANT_OIDC_SECRET_KEY= (base64-encoded random 32 bytes)
+# APP_TENANT_OIDC_SECRET_KEY_ID=1
+APP_TENANT_OIDC_ALLOW_ENROLLMENT=false
+`, "APP_", m.Project.EnvPrefix),
+	)
+}

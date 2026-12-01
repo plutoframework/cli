@@ -25,6 +25,11 @@ type Authentication struct {
 	{{if .OIDC}}
 
 	OIDC        http.Handler{{end}}
+	{{- if .Manifest.TenantOIDCOn}}
+
+	// TenantOIDC serves per-tenant begin and callback under /auth/sso.
+	TenantOIDC http.Handler
+	{{- end}}
 	{{- if .Manifest.DeviceOn}}
 
 	// Device serves the device authorization grant under /auth/device.

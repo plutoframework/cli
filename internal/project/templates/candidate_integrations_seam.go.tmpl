@@ -15,6 +15,14 @@ import (
 // third-party delivery clients and pluto-auth/methods/password only. It cannot
 // import application packages, Pluto authority modules, stores or database
 // clients, so it can never issue sessions, identities or memberships.
+{{- if .Manifest.TenantOIDCOn}}
+//
+// [auth.tenant_oidc] adds Integrations.TenantOIDC: the tenant key and
+// callback URL of sign-in and administration, the tenant id of a key, tenant
+// membership, the optional break-glass exemption and both audit sinks. Startup
+// fails until the required ones are set. This package may also import
+// pluto-auth/methods/oidc for its event sink and nothing else of Pluto.
+{{- end}}
 func New(_ context.Context, shared Shared) (Integrations, error) {
 	_ = shared
 

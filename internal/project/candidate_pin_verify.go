@@ -67,6 +67,48 @@ var (
 )
 `
 
+// candidateTenantOIDCProbe references the APIs per-tenant OIDC generation
+// depends on: tenant providers, the audited tenant administration, the sealed
+// secret protector, the provider and policy stores and the SSO-required
+// password sign-in gate with its fenced store option. It is checked only when
+// the profile binds per-tenant OIDC, so a pin that predates these APIs fails
+// to compile instead of being trusted by its version string.
+const candidateTenantOIDCProbe = `package probe
+
+import (
+	"github.com/plutoframework/pluto-auth/methods/oidc"
+	"github.com/plutoframework/pluto-auth/methods/oidc/oidchttp"
+	"github.com/plutoframework/pluto-auth/methods/password"
+	authpostgres "github.com/plutoframework/pluto-auth/stores/postgres"
+	oidcpostgres "github.com/plutoframework/pluto-auth/stores/postgres/oidc"
+)
+
+var (
+	_ = oidc.NewTenantService
+	_ oidc.TenantConfig
+	_ = oidchttp.NewTenant
+	_ oidchttp.TenantConfig
+	_ = oidc.NewTenantAdmin
+	_ oidc.TenantAdminConfig
+	_ = (*oidc.TenantAdmin).CreateProvider
+	_ = (*oidc.TenantAdmin).SetSSORequired
+	_ oidc.Event
+	_ oidc.EventSink
+	_ = oidc.NewAESProtector
+	_ = oidcpostgres.New
+	_ = oidcpostgres.NewProviders
+	_ = oidcpostgres.NewPolicies
+	_ = password.NewSignInGate
+	_ password.SignInGateConfig
+	_ password.TenantMembership
+	_ password.SSOExemption
+	_ password.GatedStore
+	_ password.EventSink
+	_ = password.LifecycleConfig{}.SignInGate
+	_ = authpostgres.WithSignInGate
+)
+`
+
 // goModuleInfo is the subset of go list -m -json and go mod download -json
 // output used here. Error is a string for downloads and an object for lists.
 type goModuleInfo struct {
@@ -333,6 +375,29 @@ func VerifyCandidatePins(
 				"candidate APIs: %w",
 			err,
 		)
+	}
+
+	if profile.TenantOIDC {
+		if err := os.WriteFile(
+			filepath.Join(directory, "probe_tenant_oidc.go"),
+			[]byte(candidateTenantOIDCProbe),
+			0o600,
+		); err != nil {
+			return nil, err
+		}
+
+		if _, err := goModuleCommand(
+			ctx,
+			directory,
+			"build",
+			"./...",
+		); err != nil {
+			return nil, fmt.Errorf(
+				"pinned candidate modules do not provide the per-tenant "+
+					"OIDC and sign-in gate APIs: %w",
+				err,
+			)
+		}
 	}
 
 	output, err := goModuleCommand(

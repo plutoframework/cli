@@ -130,7 +130,7 @@ func (m Manifest) Validate() error {
 	}
 
 	if err := ValidateBoundaryProfile(
-		m.Boundary,
+		m.BoundaryBindings(),
 		m.Capabilities.Tenancy,
 	); err != nil {
 		return err
@@ -270,6 +270,10 @@ func (m Manifest) Validate() error {
 	}
 
 	if err := validateAuthDevice(m); err != nil {
+		return err
+	}
+
+	if err := validateAuthTenantOIDC(m); err != nil {
 		return err
 	}
 

@@ -501,6 +501,16 @@ func managedPublished(m Manifest) (map[string][]byte, error) {
 		)
 	}
 
+	if m.TenantOIDCOn() {
+		catalog.WriteString(
+			"TenantOIDCBegin,\nTenantOIDCCallback,\nTenantSSOProviderGet,\n" +
+				"TenantSSOProviderCreate,\nTenantSSOProviderUpdate,\n" +
+				"TenantSSOProviderRotate,\nTenantSSOProviderDisable,\n" +
+				"TenantSSOProviderEnable,\nTenantSSOProviderDelete,\n" +
+				"TenantSSOPolicyGet,\nTenantSSOPolicySet,\n",
+		)
+	}
+
 	catalog.WriteString("}\n}\n")
 	composition.WriteString("}\n")
 	definitions.WriteString(
@@ -713,7 +723,7 @@ func InitialFiles(m Manifest) (map[string][]byte, error) {
 	}
 
 	files["go.mod"], err = AdoptBoundaryModules(
-		m.Boundary,
+		m.BoundaryBindings(),
 		len(m.Agents) > 0,
 		files["go.mod"],
 	)
