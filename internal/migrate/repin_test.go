@@ -83,6 +83,7 @@ func TestRepinMovesOnePinnedLibraryTogether(t *testing.T) {
 	}
 
 	assertLockMatchesManaged(t, root)
+	assertNoPinDrift(t, root)
 
 	_, manifest, err := project.Discover(root)
 	if err != nil {
@@ -115,6 +116,43 @@ func TestRepinMovesOnePinnedLibraryTogether(t *testing.T) {
 	if err != nil || len(again.Paths()) != 0 {
 		t.Fatalf("repin not idempotent: %v %v", err, again.Paths())
 	}
+}
+
+// assertNoPinDrift fails when architecture inspection reports ARCH607, which
+// means go.mod no longer matches [boundary.pins].
+func assertNoPinDrift(t *testing.T, root string) {
+	t.Helper()
+
+	for _, diagnostic := range project.InspectArchitecture(root).Diagnostics {
+		if diagnostic.ID == "ARCH607" {
+			t.Fatalf("unexpected ARCH607: %s", diagnostic.Message)
+		}
+	}
+}
+
+func TestRepinPinsEditedAloneReportArch607(t *testing.T) {
+	root := pinnedApplication(t)
+	assertNoPinDrift(t, root)
+
+	core := "github.com/plutoframework/pluto-core"
+	old := pinnedCandidateSources().Pins[core]
+	manifest := readTree(t, root, "pluto.toml")
+
+	if !strings.Contains(manifest, old) {
+		t.Fatalf("pluto.toml does not record %s:\n%s", old, manifest)
+	}
+
+	writeTree(t, root, map[string]string{
+		"pluto.toml": strings.Replace(manifest, old, repinCoreVersion, 1),
+	})
+
+	for _, diagnostic := range project.InspectArchitecture(root).Diagnostics {
+		if diagnostic.ID == "ARCH607" {
+			return
+		}
+	}
+
+	t.Fatal("hand-edited pin did not produce ARCH607")
 }
 
 func TestRepinBlocksOnHandEditedManagedFile(t *testing.T) {
