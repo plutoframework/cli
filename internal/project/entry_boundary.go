@@ -172,9 +172,7 @@ func inspectEntryBoundaries(
 				) ||
 					relative == "internal/app/worker_runtime_gen.go" ||
 					(m.Boundary.Mode == "candidate" &&
-						(relative == "internal/app/candidate_operations_"+
-							"gen.go" ||
-
+						(isCandidateFactory(relative) ||
 							relative == "internal/access/caller_gen.go")))
 			allowedWorker = allowedWorker ||
 				managed[relative] && m.tenantJobFile(relative)
@@ -233,9 +231,7 @@ func inspectEntryBoundaries(
 					selector.Sel.Name == "NewWorker" &&
 					relative != "internal/app/worker_runtime_gen.go" &&
 					(m.Boundary.Mode != "candidate" ||
-						relative != "internal/app/"+
-							"candidate_operations_gen.go" ||
-
+						!isCandidateFactory(relative) ||
 						!managed[relative]) &&
 
 					!worker {

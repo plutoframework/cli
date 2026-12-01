@@ -49,6 +49,11 @@ type Operation struct {
 	Auth      string `toml:"auth,omitempty"`
 	Principal string `toml:"principal,omitempty"`
 
+	// Trust marks a generated federated trust administration operation:
+	// "create", "list" or "delete". Its body is generated, never authored;
+	// see manifest_federated.go.
+	Trust string `toml:"trust,omitempty"`
+
 	// Tenant-iterating jobs (scope = "each_tenant"); see manifest_tenantjobs.go.
 	Schedule    string `toml:"schedule,omitempty"`
 	ServiceRole string `toml:"service_role,omitempty"`

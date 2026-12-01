@@ -18,8 +18,6 @@ const (
 	roleLogic   = "logic"
 	roleAdapter = "adapter"
 
-	candidateFactory = "internal/app/candidate_operations_gen.go"
-
 	candidateAdaptersFile = "internal/app/candidate_adapters_gen.go"
 	corePagination        = "github.com/plutoframework/pluto-core/pagination"
 	coreState             = "github.com/plutoframework/pluto-core/state"
@@ -85,8 +83,7 @@ func addAuthoredRules(
 			lowerAction(operation.Action)
 		gate := base + "_gate_gen.go"
 		workflow := base + "_workflow_gen.go"
-		body := rolesLogicDir + operation.Group + "/" +
-			lowerAction(operation.Action) + ".go"
+		body := operation.logicFile()
 		logicNamespace := module + "/" + rolesLogicDir + operation.Group
 
 		if operation.Scope == ScopeProvision {
@@ -149,6 +146,13 @@ func addAuthoredRules(
 		rules.managed[machinePortsFile] = true
 		rules.managed[machineStorageFile] = true
 		rules.managed[machineTransportFile] = true
+
+		if m.HasFederated() {
+			rules.managed[machineFederatedFile] = true
+			rules.managed[machineJWTFile] = true
+			rules.managed[machineTrustFile] = true
+		}
+
 		rules.addCapability(
 			module+"/internal/ports/machineauth",
 			"NewVerified",
@@ -159,9 +163,11 @@ func addAuthoredRules(
 	rules.addCapability(
 		scopeNamespace,
 		"NewDB",
-		candidateFactory,
-		candidateAdaptersFile,
-		scopetestFile,
+		append(
+			candidateFactoryPaths(m.Operations),
+			candidateAdaptersFile,
+			scopetestFile,
+		)...,
 	)
 
 	queryOwners := []string{}
@@ -457,12 +463,11 @@ func checkAuthoredBodies(
 	}
 
 	for _, operation := range m.Operations {
-		if operation.Body != BodyAuthored {
+		if operation.Body != BodyAuthored || operation.isTrust() {
 			continue
 		}
 
-		path := rolesLogicDir + operation.Group + "/" +
-			lowerAction(operation.Action) + ".go"
+		path := operation.logicFile()
 		if declared[path+"#"+operation.Action] {
 			continue
 		}

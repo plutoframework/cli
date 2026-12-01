@@ -79,7 +79,7 @@ func TestAuthoredWriteEndpointIdempotent(t *testing.T) {
 		t.Error("the idempotency claim precedes authorization")
 	}
 
-	runtime := string(files["internal/app/candidate_operations_gen.go"])
+	runtime := string(files[candidateRuntimeFile])
 	if !strings.Contains(runtime, "transport.NewIdempotency(") {
 		t.Error("the runtime does not build the durable idempotency handler")
 	}
@@ -112,7 +112,7 @@ func TestAuthoredWriteEndpointExempt(t *testing.T) {
 		t.Errorf("an exempt write must not take a claim: %s", handler)
 	}
 
-	runtime := string(files["internal/app/candidate_operations_gen.go"])
+	runtime := string(files[candidateRuntimeFile])
 	if strings.Contains(runtime, "NewIdempotency") {
 		t.Error("the runtime built an idempotency handler nothing uses")
 	}

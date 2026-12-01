@@ -1,0 +1,167 @@
+package {{.Group}}
+
+import (
+	"context"
+{{- if ne .Authored.Trust "delete"}}
+	"encoding/json"
+{{- end}}
+{{- if eq .Authored.Trust "create"}}
+	"fmt"
+
+	"{{.Module}}/internal/domain"
+{{- end}}
+
+	models "{{.Module}}/internal/models/{{.Group}}"
+	"{{.Module}}/internal/scope"
+)
+
+// {{.Action}} is the generated body of {{.Authored.ID}}: federated trust
+// administration for {{.Authored.TrustOwner}}. Pluto owns this file. It is
+// reachable only through the generated gate, which has verified identity,
+// tenant membership and the declared admin permission, and the transaction
+// trust methods it calls work only inside an operation on the declared admin
+// resource. The tenant is always the transaction's, never the request's.
+{{- if eq .Authored.Trust "create"}}
+func {{.Action}}(
+	ctx context.Context,
+	e scope.Execution,
+	p {{.Action}}Ports,
+	in models.{{.Action}}Request,
+) (models.{{.Authored.TrustOutput}}, error) {
+	var out models.{{.Authored.TrustOutput}}
+
+	var claims map[string]string
+
+	if len(in.Claims) != 0 {
+		if err := json.Unmarshal(in.Claims, &claims); err != nil {
+			return out, fmt.Errorf("%w: claims", domain.ErrInvalidInput)
+		}
+	}
+
+	err := p.TxDB.Write(ctx, e, func(ctx context.Context, tx scope.Tx) error {
+		entry, err := tx.CreateTrust(
+			ctx,
+			{{printf "%q" .Authored.TrustOwner}},
+			scope.TrustInput{
+				Issuer:   in.Issuer,
+				Audience: in.Audience,
+				Subject:  in.Subject,
+				Claims:   claims,
+				Role:     in.Role,
+			},
+		)
+		if err != nil {
+			return err
+		}
+
+		out, err = trustResponse{{.Action}}(entry)
+
+		return err
+	})
+
+	return out, err
+}
+{{- else if eq .Authored.Trust "list"}}
+func {{.Action}}(
+	ctx context.Context,
+	e scope.Execution,
+	p {{.Action}}Ports,
+	_ models.{{.Action}}Request,
+) (models.{{.Authored.TrustOutput}}, error) {
+	var out models.{{.Authored.TrustOutput}}
+
+	err := p.TxDB.Read(ctx, e, func(ctx context.Context, tx scope.Tx) error {
+		entries, err := tx.ListTrusts(ctx, {{printf "%q" .Authored.TrustOwner}})
+		if err != nil {
+			return err
+		}
+
+		items := make([]trustItem{{.Action}}, 0, len(entries))
+
+		for _, entry := range entries {
+			claims, err := json.Marshal(trustClaims{{.Action}}(entry))
+			if err != nil {
+				return err
+			}
+
+			items = append(items, trustItem{{.Action}}{
+				ID:       entry.ID,
+				Issuer:   entry.Issuer,
+				Audience: entry.Audience,
+				Subject:  entry.Subject,
+				Role:     entry.Role,
+				Claims:   claims,
+			})
+		}
+
+		out.Entries, err = json.Marshal(items)
+
+		return err
+	})
+
+	return out, err
+}
+
+// trustItem{{.Action}} is one entry of the listed trust set. The audience is
+// the exact value the issuer must put in the aud claim of its tokens.
+type trustItem{{.Action}} struct {
+	ID       string          `json:"id"`
+	Issuer   string          `json:"issuer"`
+	Audience string          `json:"audience"`
+	Subject  string          `json:"subject"`
+	Role     string          `json:"role"`
+	Claims   json.RawMessage `json:"claims"`
+}
+{{- else}}
+func {{.Action}}(
+	ctx context.Context,
+	e scope.Execution,
+	p {{.Action}}Ports,
+	in models.{{.Action}}Request,
+) (models.{{.Authored.TrustOutput}}, error) {
+	err := p.TxDB.Write(ctx, e, func(ctx context.Context, tx scope.Tx) error {
+		return tx.DeleteTrust(
+			ctx,
+			{{printf "%q" .Authored.TrustOwner}},
+			in.ID,
+		)
+	})
+	if err != nil {
+		return models.{{.Authored.TrustOutput}}{}, err
+	}
+
+	return models.{{.Authored.TrustOutput}}{ID: in.ID}, nil
+}
+{{- end}}
+{{- if ne .Authored.Trust "delete"}}
+
+// trustClaims{{.Action}} is the claim match of an entry, never null.
+func trustClaims{{.Action}}(entry scope.TrustEntry) map[string]string {
+	if entry.Claims == nil {
+		return map[string]string{}
+	}
+
+	return entry.Claims
+}
+{{- end}}
+{{- if eq .Authored.Trust "create"}}
+
+// trustResponse{{.Action}} maps a stored entry to the declared output model.
+func trustResponse{{.Action}}(
+	entry scope.TrustEntry,
+) (models.{{.Authored.TrustOutput}}, error) {
+	claims, err := json.Marshal(trustClaims{{.Action}}(entry))
+	if err != nil {
+		return models.{{.Authored.TrustOutput}}{}, err
+	}
+
+	return models.{{.Authored.TrustOutput}}{
+		ID:       entry.ID,
+		Issuer:   entry.Issuer,
+		Audience: entry.Audience,
+		Subject:  entry.Subject,
+		Role:     entry.Role,
+		Claims:   claims,
+	}, nil
+}
+{{- end}}
