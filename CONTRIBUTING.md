@@ -26,6 +26,10 @@ Run from this repository's root:
 mise exec golangci-lint@2.15.0 -- ./scripts/check.sh
 ```
 
+`scripts/check.sh` runs `go test -timeout 20m`. `internal/cli` compiles many
+generated apps (about 510s idle), so Go's default 10m timeout fails under load.
+Set `PLUTO_TEST_TIMEOUT` (e.g. `30m`) to override on slower hosts.
+
 Use the repository's additional race, bounded fuzz/mutation and integration checks
 for the behavior changed. Real-service checks require isolated services; a skip is
 not a pass. For docs-only changes, check links and execute changed examples. Never
