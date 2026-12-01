@@ -120,7 +120,31 @@ func TestCandidateBlueprintCreatesTheDeliverySeam(t *testing.T) {
 		args = append(args, "--candidate-"+name+"-source", source)
 	}
 
-	mustInvoke(t, root, args...)
+	// The empty library modules cannot build the OpenAPI program, so init
+	// reports that step failing after it has written every project file.
+	if output, err := invoke(t, root, args...); err != nil &&
+		!strings.Contains(err.Error(), "OpenAPI generation failed") {
+		t.Fatalf("pluto %v: %v\n%s", args, err, output)
+	}
+
+	for path, body := range map[string]string{
+		"db/migrations/010_notes.sql": "CREATE TABLE notes (\n" +
+			"    org_id text NOT NULL,\n" +
+			"    id bigserial PRIMARY KEY,\n" +
+			"    email text NOT NULL\n);\n",
+		"db/queries/notes/notes.sql": "-- name: AddNote :exec\n" +
+			"INSERT INTO notes (org_id, email) " +
+			"VALUES (@org_id, @email);\n",
+	} {
+		target := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(target, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	blueprint := filepath.Join(root, "deliveries-blueprint.toml")
 	if err := os.WriteFile(
@@ -173,7 +197,9 @@ func TestCandidateBlueprintCreatesTheDeliverySeam(t *testing.T) {
 	senderDiagnostics := func() []string {
 		ids := []string{}
 
-		for _, diagnostic := range project.InspectArchitecture(root).Diagnostics {
+		report := project.InspectArchitecture(root)
+
+		for _, diagnostic := range report.Diagnostics {
 			if diagnostic.File == "internal/senders/welcome/sender.go" {
 				ids = append(ids, diagnostic.ID)
 			}

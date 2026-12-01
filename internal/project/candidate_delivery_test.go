@@ -667,7 +667,6 @@ func Send(
 	report := InspectArchitecture(root)
 
 	for _, diagnostic := range report.Diagnostics {
-
 		for _, prefix := range []string{
 			"internal/messages/", "internal/senders/", "internal/delivery/",
 			deliveryWiringFile,
