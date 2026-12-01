@@ -80,6 +80,23 @@ func TestCandidateTenantOIDCEndToEnd(t *testing.T) {
 		}
 	}
 
+	// Until the declaration exists the project is an ordinary candidate
+	// project: the optional OIDC module bindings written by the flag neither
+	// fail the architecture check nor an unrelated blueprint.
+	if report := project.InspectArchitecture(root); !report.Passed {
+		t.Fatalf("undeclared tenant OIDC architecture: %+v",
+			report.Diagnostics)
+	}
+
+	writeSeam(t, root, "plain-blueprint.toml", `[[roles]]
+id = "auditor"
+name = "Auditor"
+description = "Reads audit records."
+permissions = []
+`)
+	mustInvoke(t, root, "--no-input", "add", "blueprint", "--dry-run",
+		"--file", filepath.Join(root, "plain-blueprint.toml"))
+
 	blueprint, err := os.ReadFile(
 		filepath.Join("testdata", "tenantoidc", "blueprint.toml"),
 	)

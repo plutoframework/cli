@@ -1,6 +1,7 @@
 package project
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -510,5 +511,102 @@ func TestTenantOIDCBindsItsModules(t *testing.T) {
 	replacements, err = CandidateReplacements(source)
 	if err != nil || len(replacements) != 9 {
 		t.Fatalf("replacements=%v err=%v", replacements, err)
+	}
+}
+
+func TestTenantOIDCReservesAdministrationRoutes(t *testing.T) {
+	for path, reserved := range map[string]bool{
+		"/sso/provider":               true,
+		"/sso/provider/rotate-secret": true,
+		"/sso/provider/{id}":          true,
+		"/sso/policy":                 true,
+		"/sso/other":                  false,
+		"/sso":                        false,
+		"/orgs":                       false,
+	} {
+		if got := tenantOIDCReservedPath(path); got != reserved {
+			t.Fatalf("%s reserved=%v, want %v", path, got, reserved)
+		}
+	}
+
+	m := tenantOIDCFixture(t)
+	index := -1
+
+	for i, entry := range m.Endpoints {
+		if entry.ResourceSource == "" {
+			index = i
+
+			break
+		}
+	}
+
+	if index < 0 {
+		t.Fatal("fixture declares no plain endpoint")
+	}
+
+	m.Endpoints[index].Path = "/sso/policy"
+
+	if err := m.Validate(); err == nil ||
+		!strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("declared /sso/policy accepted: %v", err)
+	}
+
+	// Without the declaration the path stays available.
+	m.Auth = nil
+
+	if err := m.Validate(); err != nil &&
+		strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("path reserved without the declaration: %v", err)
+	}
+}
+
+func TestOptionalOIDCReplacementsSurviveUndeclared(t *testing.T) {
+	profile := boundaryProfileFixture(t)
+
+	// pluto init --candidate-tenant-oidc with sources binds the OIDC modules
+	// before [auth.tenant_oidc] is declared.
+	profile.TenantOIDC = true
+	writeTenantOIDCModules(t, profile)
+
+	current, err := ConfigureBoundaryModules(
+		profile,
+		false,
+		[]byte(boundaryBaseModule),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The declaration is absent, so the profile no longer binds them.
+	profile.TenantOIDC = false
+
+	again, err := ConfigureBoundaryModules(profile, false, current)
+	if err != nil {
+		t.Fatalf("declaration-off project rejected: %v", err)
+	}
+
+	if !bytes.Equal(current, again) {
+		t.Fatal("declaration-off configuration rewrote go.mod")
+	}
+
+	// A replacement outside the declared checkout is still refused.
+	elsewhere := t.TempDir()
+	rewritten := strings.Replace(
+		string(current),
+		filepath.Join(profile.AuthSource, "methods", "oidc"),
+		elsewhere,
+		1,
+	)
+
+	if rewritten == string(current) {
+		t.Fatal("fixture go.mod does not replace the OIDC method module")
+	}
+
+	if _, err := ConfigureBoundaryModules(
+		profile,
+		false,
+		[]byte(rewritten),
+	); err == nil {
+		t.Fatal("replacement outside the declared source accepted")
 	}
 }

@@ -952,7 +952,11 @@ Declare it with `pluto add blueprint` (it may join an existing `[auth]`). It
 binds `methods/oidc` and `stores/postgres/oidc`: pass `--candidate-tenant-oidc`
 to `pluto init` or `pluto migrate` so revisions resolve them, or add their pins.
 Pin verification then also compiles a probe of the tenant and gate APIs, so
-older pins are rejected; without the declaration nothing changes.
+older pins are rejected; without the declaration nothing changes. Declaring it
+on a pinned project re-runs that verification in `pluto add blueprint`.
+`--candidate-tenant-oidc` with local sources binds the two modules before the
+declaration exists; the undeclared project stays valid. `/sso/provider`,
+`/sso/provider/*` and `/sso/policy` are reserved once declared.
 
 Generated:
 

@@ -159,3 +159,12 @@ func validateTenantOIDCSuccess(path string) error {
 
 	return nil
 }
+
+// tenantOIDCReservedPath reports the administration routes a declared
+// [auth.tenant_oidc] generates, which declared endpoints must not claim.
+func tenantOIDCReservedPath(path string) bool {
+	path = canonicalRoute(path)
+
+	return path == "/sso/provider" || path == "/sso/policy" ||
+		strings.HasPrefix(path, "/sso/provider/")
+}

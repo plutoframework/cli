@@ -315,7 +315,8 @@ func addBlueprintCommand(options Options) *cobra.Command {
 				}
 			}
 
-			if blueprint.Database != nil || len(blueprint.Tables) > 0 {
+			if blueprint.Database != nil || len(blueprint.Tables) > 0 ||
+				(blueprint.Auth != nil && blueprint.Auth.TenantOIDC != nil) {
 				if err := merge(
 					project.ProposeRuntimeRoleMigration(root, manifest, files),
 				); err != nil {
@@ -377,6 +378,19 @@ func applyBlueprintChange(
 
 		previous[name], err = os.ReadFile(path)
 		if err != nil {
+			return err
+		}
+	}
+
+	// Turning per-tenant OIDC on for a pinned project re-proves the pins
+	// against the tenant OIDC and sign-in gate APIs before anything is
+	// written; pluto init and migrate do the same through their flag.
+	if manifest.TenantOIDCOn() && !old.TenantOIDCOn() &&
+		len(manifest.Boundary.Pins) > 0 {
+		if _, err := project.VerifyCandidatePins(
+			cmd.Context(),
+			manifest.BoundaryBindings(),
+		); err != nil {
 			return err
 		}
 	}
