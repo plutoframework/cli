@@ -3,239 +3,34 @@ package project
 import (
 	"bytes"
 	"fmt"
-	"go/format"
-	"sort"
-	"strconv"
 )
 
+// candidateRuntimeFile is the root of the generated runtime factory: the
+// runtime types, the constructor and the shared dependencies. The operation
+// wiring of every group lives in its own shard; see candidate_shard.go.
+const candidateRuntimeFile = "internal/app/candidate_runtime_gen.go"
+
+// candidateRuntime renders the root factory file. It composes the shared
+// dependencies once and calls one generated builder per operation group.
 func candidateRuntime(m Manifest) ([]byte, error) {
 	var source bytes.Buffer
 
-	q := strconv.Quote
-
-	fmt.Fprintf(
-		&source,
-		`package app
-
-import (
-	"context"
-	"errors"
-	"log/slog"
-	"net/http"
-"github.com/go-chi/chi/v5"
-"github.com/jackc/pgx/v5/pgxpool"
-auth "github.com/plutoframework/pluto-auth"
-"github.com/plutoframework/pluto-core/cache"
-identitygate "github.com/plutoframework/pluto-rbac/identity"
-jobs "github.com/plutoframework/pluto-jobs"
-jobspostgres "github.com/plutoframework/pluto-jobs/stores/postgres"
-`,
-	)
-
-	if m.hasScope(ScopeProvision) || m.hasScope(ScopeLookup) ||
-		m.hasScope(ScopeEnroll) || m.hasEachTenant() {
-		source.WriteString("\t\"time\"\n")
-	}
-
-	if m.hasIdempotentWrites() {
-		source.WriteString(
-			"\tidempostgres \"github.com/plutoframework/pluto-core/stores/" +
-				"postgres\"\n",
-		)
-	}
-
-	if m.hasEachTenant() {
-		source.WriteString("\t\"sync\"\n")
-		fmt.Fprintf(
-			&source,
-			"\t\"%s/internal/storage/tenantindex\"\n",
-			m.Project.Module,
-		)
-	}
-
 	local := m.Capabilities.LocalCredentials
-	internalImports := []string{
-		"access",
-		"config",
-		"transport",
-		"features",
-		"storage/identity",
-		"paths",
-	}
 
-	if local {
-		internalImports = append(internalImports, "auth/credentials")
-	} else {
-		fmt.Fprintf(
-			&source,
-			`authpostgres "github.com/plutoframework/pluto-auth/stores/postgres"
-`,
-		)
-	}
-
-	if m.HasMachine() {
-		internalImports = append(internalImports, "storage/machineauth")
-	}
-
-	if m.AuthEventsOn() && m.HasMachine() {
-		fmt.Fprintf(
-			&source,
-			"\tmachineports %s\n",
-			q(m.Project.Module+"/internal/ports/machineauth"),
-		)
-	}
-
-	if m.AuthEventsOn() {
-		operation, _ := m.Operation(m.Auth.Events.Operation)
-		fmt.Fprintf(
-			&source,
-			"\tauthEventModels %s\n",
-			q(m.Project.Module+"/internal/models/"+operation.Group),
-		)
-	}
-
-	for _, name := range internalImports {
-		fmt.Fprintf(&source, `	%s
-`, q(m.Project.Module+"/internal/"+name))
-	}
-
-	groups := map[string]bool{}
-	resources := map[string]ResourceContract{}
-	contracts := map[string]OperationContract{}
-
-	usedResources := map[string]bool{}
-	for _, contract := range m.OperationContracts {
-		usedResources[contract.Resource] = true
-	}
-
-	for _, resource := range m.Resources {
-		resources[resource.ID()] = resource
-		if usedResources[resource.ID()] {
-			groups[resource.Group] = true
-		}
-	}
-
-	sorted := []string{}
-	for group := range groups {
-		sorted = append(sorted, group)
-	}
-
-	sort.Strings(sorted)
-
-	for _, group := range sorted {
-		fmt.Fprintf(
-			&source,
-			`%sdomain %s
-%sdata %s
-`,
-			group,
-			q(m.Project.Module+"/internal/domain/"+group),
-			group,
-			q(m.Project.Module+"/internal/storage/"+group),
-		)
-	}
-
-	opGroups := map[string]bool{}
-	effectGroups := map[string]bool{}
-	handlerGroups := map[string]bool{}
-	jobGroups := map[string]bool{}
-
-	for _, operation := range m.Operations {
-		opGroups[operation.Group] = true
-	}
-
-	for _, contract := range m.OperationContracts {
-		contracts[contract.ID] = contract
-		if contract.Kind == "effect" {
-			effectGroups[resources[contract.Resource].Group] = true
-		}
-	}
-
-	for _, entry := range m.Endpoints {
-		handlerGroups[entry.Group] = true
-	}
-
-	for _, job := range m.Jobs {
-		jobGroups[job.Group] = true
-	}
-
-	for _, item := range []struct {
-		set         map[string]bool
-		alias, path string
-	}{
-		{opGroups, "operations", "operations"},
-		{effectGroups, "effects", "infrastructure"},
-		{handlerGroups, "handlers", "handlers"},
-		{jobGroups, "jobs", "jobs"},
-	} {
-		names := []string{}
-		for group := range item.set {
-			names = append(names, group)
-		}
-
-		sort.Strings(names)
-
-		for _, group := range names {
-			fmt.Fprintf(
-				&source,
-				`%s%s %s
-`,
-				group,
-				item.alias,
-				q(m.Project.Module+"/internal/"+item.path+"/"+group),
-			)
-		}
+	shared, err := candidateSharedUsage(m)
+	if err != nil {
+		return nil, err
 	}
 
 	authoredGroups := map[string]bool{}
-	lookupGroups := map[string]bool{}
 
 	for _, operation := range m.Operations {
 		if operation.isAuthored() {
 			authoredGroups[operation.Group] = true
 		}
-
-		if operation.Scope == ScopeLookup {
-			lookupGroups[operation.Group] = true
-		}
 	}
 
-	for group := range lookupGroups {
-		fmt.Fprintf(
-			&source,
-			`%slookup %s
-`,
-			group,
-			q(m.Project.Module+"/internal/storage/"+group),
-		)
-	}
-
-	if len(authoredGroups) > 0 {
-		source.WriteString(
-			`rbac "github.com/plutoframework/pluto-rbac"
-`,
-		)
-
-		names := []string{}
-		for group := range authoredGroups {
-			names = append(names, group)
-		}
-
-		sort.Strings(names)
-
-		for _, group := range names {
-			fmt.Fprintf(
-				&source,
-				`%slogic %s
-`,
-				group,
-				q(m.Project.Module+"/internal/logic/"+group),
-			)
-		}
-	}
-
-	source.WriteString(`)
-
+	source.WriteString(`
 type CandidateOperations struct {
 `)
 
@@ -260,8 +55,36 @@ type CandidateRuntime struct {
 	candidateRuntimePool    *pgxpool.Pool
 	candidateRuntimeLogger  *slog.Logger
 }
+
+// candidateBuild is what the constructor hands every group builder: the
+// shared dependencies, composed once. A group shard never constructs its
+// own pool, policy or authentication.
+type candidateBuild struct {
+	runtime        *CandidateRuntime
+	pool           *pgxpool.Pool
+	store          cache.Store
+	environment    string
+	destinations   map[string]string
+	policy         *rbac.Policy
+	authorizer     *rbac.Authorizer
+	authentication transport.Authentication
+	memberships    *identity.Memberships
 `,
 	)
+
+	if shared["adapters"] {
+		source.WriteString("\tadapters AuthoredAdapters\n")
+	}
+
+	if shared["machineVerifier"] {
+		source.WriteString("\tmachineVerifier *machineauth.Verifier\n")
+	}
+
+	if shared["machineEnroller"] {
+		source.WriteString("\tmachineEnroller *machineauth.Enroller\n")
+	}
+
+	source.WriteString("}\n\n")
 	source.WriteString(
 		`func (r *CandidateRuntime) Handler() http.Handler {
 	return r.candidateRuntimeHandler
@@ -388,185 +211,58 @@ func NewCandidateRuntime(
 `,
 	)
 
-	for _, resource := range m.Resources {
-		if !usedResources[resource.ID()] {
-			continue
-		}
+	groups := candidateOperationGroups(m.Operations)
 
-		fmt.Fprintf(
-			&source,
-			`
-	machine%s, err := %sdomain.New%sMachine()
-	if err != nil {
-		return nil, err
+	if shared["adapters"] {
+		source.WriteString("\n\tadapters := NewAuthoredAdapters(pool)\n")
 	}
-`,
-			resource.Group+resource.Name,
-			resource.Group,
-			resource.Name,
+
+	if shared["machineVerifier"] {
+		source.WriteString(
+			"\n\tmachineVerifier := machineauth.NewVerifier(pool)\n",
 		)
 	}
 
-	if len(authoredGroups) > 0 && len(m.Ports) > 0 {
+	if shared["machineEnroller"] {
+		source.WriteString(
+			"\n\tmachineEnroller := machineauth.NewEnroller(pool)\n",
+		)
+	}
+
+	if len(groups) > 0 {
 		source.WriteString(
 			`
-	adapters := NewAuthoredAdapters(pool)
+	build := candidateBuild{
+		runtime:        runtime,
+		pool:           pool,
+		store:          store,
+		environment:    environment,
+		destinations:   destinations,
+		policy:         policy,
+		authorizer:     authorizer,
+		authentication: authentication,
+		memberships:    memberships,
 `,
 		)
-	}
 
-	if m.HasMachine() {
-		source.WriteString(
-			`
-	machineVerifier := machineauth.NewVerifier(pool)
-	machineEnroller := machineauth.NewEnroller(pool)
-
-	_, _ = machineVerifier, machineEnroller
-`,
-		)
-	}
-
-	for index, operation := range m.Operations {
-		if operation.Scope == ScopeEachTenant {
-			writeEachTenantOperation(&source, operation, index)
-
-			continue
-		}
-
-		if operation.Scope != "" {
-			if err := writeSystemOperation(
-				&source,
-				m,
-				operation,
-				index,
-			); err != nil {
-				return nil, err
+		for _, name := range candidateSharedNames {
+			if shared[name] {
+				fmt.Fprintf(&source, "\t\t%[1]s: %[1]s,\n", name)
 			}
-
-			continue
 		}
 
-		if operation.isMachine() {
-			writeMachineOperation(&source, operation)
+		source.WriteString("\t}\n")
+	}
 
-			continue
-		}
-
-		if operation.isAuthored() {
-			writeAuthoredOperation(&source, operation, index)
-
-			continue
-		}
-
-		contract := contracts[operation.ID()]
-		resource := resources[contract.Resource]
-		suffix := fmt.Sprint(index)
+	for _, group := range groups {
 		fmt.Fprintf(
 			&source,
 			`
-	policy%s, err := %sdata.New%sResourcePolicy(
-		pool,
-		%s,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	requirement%s, err := authorizer.Require(%s)
-	if err != nil {
-		return nil, err
-	}
-
-	resource%s, err := requirement%s.WithResourcePolicy(
-		policy%s,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	gate%s, err := identitygate.New(
-		authentication.Manager,
-		resource%s,
-		memberships,
-	)
-	if err != nil {
+	if err := %s(build); err != nil {
 		return nil, err
 	}
 `,
-			suffix,
-			resource.Group,
-			resource.Name,
-			q(operation.ID()),
-			suffix,
-			q(operation.Permission),
-			suffix,
-			suffix,
-			suffix,
-			suffix,
-			suffix,
-		)
-
-		if contract.Kind == "effect" {
-			fmt.Fprintf(
-				&source,
-				`
-	data%s, err := %seffects.New%sDelivery(
-		pool,
-		gate%s,
-		destinations[%s],
-	)
-	if err != nil {
-		return nil, err
-	}
-`,
-				suffix,
-				resource.Group,
-				symbol(operation.Endpoint()),
-				suffix,
-				q(operation.ID()),
-			)
-		} else {
-			fmt.Fprintf(
-				&source,
-				`
-	data%s, err := %sdata.New%sData(
-		pool,
-		gate%s,
-		machine%s,
-		store,
-		%s,
-		environment,
-		%s,
-	)
-	if err != nil {
-		return nil, err
-	}
-`,
-				suffix,
-				resource.Group,
-				resource.Name,
-				suffix,
-				resource.Group+resource.Name,
-				q(m.Project.Name),
-				q(operation.ID()),
-			)
-		}
-
-		fmt.Fprintf(
-			&source,
-			`
-	runtime.Operations.%s = %soperations.New%s(
-		gate%s,
-		machine%s,
-		data%s,
-	)
-`,
-			symbol(operation.Endpoint()),
-			operation.Group,
-			operation.Action,
-			suffix,
-			resource.Group+resource.Name,
-			suffix,
+			candidateBuilderName(group),
 		)
 	}
 
@@ -656,20 +352,17 @@ func NewCandidateRuntime(
 `,
 	)
 
-	for _, entry := range m.Endpoints {
-		operation, _ := m.Operation(entry.Operation)
+	for _, group := range candidateEndpointGroups(m) {
 		fmt.Fprintf(
 			&source,
 			`
-	%shandlers.Register%s(
+	%s(
 		reg,
-		runtime.Operations.%s,
+		runtime,
 		cfg.Server.BodyLimit,
 	)
 `,
-			entry.Group,
-			entry.Action,
-			symbol(operation.Endpoint()),
+			candidateRoutesName(group),
 		)
 	}
 
@@ -720,36 +413,21 @@ func (r *CandidateRuntime) Worker(
 `,
 	)
 
-	for index, job := range m.Jobs {
-		operation, _ := m.Operation(job.Operation)
+	for _, group := range candidateHandlerGroups(m) {
 		fmt.Fprintf(
 			&source,
 			`
-	handler%d, err := %sjobs.New%sHandler(
-		r.Operations.%s,
-		r.candidateRuntimeManager,
-		credentials.%s,
-	)
-	if err != nil {
+	if err := %s(
+		r,
+		credentials,
+		handlers,
+	); err != nil {
 		return nil, err
 	}
-
-	handlers[%s] = handler%d
 `,
-			index,
-			job.Group,
-			job.Action,
-			symbol(operation.Endpoint()),
-			symbol(Endpoint{Group: job.Group, Action: job.Action}),
-			q(job.Kind),
-			index,
+			candidateHandlersName(group),
 		)
 	}
-
-	source.WriteString(
-		`
-`,
-	)
 
 	writeEachTenantHandlers(&source, m)
 
@@ -780,147 +458,7 @@ func (r *CandidateRuntime) Worker(
 	source.WriteString(`var _ = identitygate.New
 `)
 
-	return format.Source(source.Bytes())
-}
-
-// writeAuthoredOperation wires one authored-body operation: its gate with the
-// tenant resource policy, and the declared adapters as the logic ports. The
-// gate is the only way the authored body runs.
-func writeAuthoredOperation(
-	source *bytes.Buffer,
-	operation Operation,
-	index int,
-) {
-	suffix := fmt.Sprint(index)
-
-	policy := "candidateTenantResource"
-	if len(operation.Path) != 0 {
-		policy = "candidateTenantResourceID"
-	}
-
-	fmt.Fprintf(
-		source,
-		`
-	requirement%[1]s, err := authorizer.Require(%[2]s)
-	if err != nil {
-		return nil, err
-	}
-
-	resource%[1]s, err := requirement%[1]s.WithResourcePolicy(
-		%[4]s(%[3]s),
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	gate%[1]s, err := identitygate.New(
-		authentication.Manager,
-		resource%[1]s,
-		memberships,
-	)
-	if err != nil {
-		return nil, err
-	}
-`,
-		suffix,
-		strconv.Quote(operation.Permission),
-		strconv.Quote(operation.Resource),
-		policy,
-	)
-
-	var ports bytes.Buffer
-
-	for _, id := range operation.Ports {
-		if foreignPort(operation.Group, id) {
-			fmt.Fprintf(
-				&ports,
-				"%s: adapters.%sTx, ",
-				foreignPortField(id),
-				adapterField(Port{ID: id}),
-			)
-
-			continue
-		}
-
-		fmt.Fprintf(
-			&ports,
-			"%s: adapters.%s, ",
-			modelName(id),
-			adapterField(Port{ID: id}),
-		)
-	}
-
-	for _, id := range operation.Ports {
-		if foreignPort(operation.Group, id) {
-			ports.WriteString("TxDB: adapters.DB, ")
-
-			break
-		}
-	}
-
-	fmt.Fprintf(
-		source,
-		`
-	runtime.Operations.%[1]s = %[2]soperations.New%[3]s(
-		gate%[4]s,
-		%[2]slogic.%[3]sPorts{%[5]s},
-	)
-`,
-		symbol(operation.Endpoint()),
-		operation.Group,
-		operation.Action,
-		suffix,
-		ports.String(),
-	)
-}
-
-// writeMachineOperation wires one machine-authenticated operation: the
-// signature verifier and the declared adapters as the logic ports. There is
-// no user gate; the verifier is the only way the authored body runs.
-func writeMachineOperation(source *bytes.Buffer, operation Operation) {
-	var ports bytes.Buffer
-
-	for _, id := range operation.Ports {
-		if foreignPort(operation.Group, id) {
-			fmt.Fprintf(
-				&ports,
-				"%s: adapters.%sTx, ",
-				foreignPortField(id),
-				adapterField(Port{ID: id}),
-			)
-
-			continue
-		}
-
-		fmt.Fprintf(
-			&ports,
-			"%s: adapters.%s, ",
-			modelName(id),
-			adapterField(Port{ID: id}),
-		)
-	}
-
-	for _, id := range operation.Ports {
-		if foreignPort(operation.Group, id) {
-			ports.WriteString("TxDB: adapters.DB, ")
-
-			break
-		}
-	}
-
-	fmt.Fprintf(
-		source,
-		`
-	runtime.Operations.%[1]s = %[2]soperations.New%[3]s(
-		machineVerifier,
-		%[2]slogic.%[3]sPorts{%[4]s},
-	)
-`,
-		symbol(operation.Endpoint()),
-		operation.Group,
-		operation.Action,
-		ports.String(),
-	)
+	return candidateWithImports(m, source.Bytes())
 }
 
 // candidateTenantResourceIDSource is the policy of operations that bind path
