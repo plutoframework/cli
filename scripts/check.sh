@@ -40,7 +40,9 @@ if [ -z "$runner" ] && ! command -v sqlc >/dev/null 2>&1; then
     exit 1
   fi
   sqlc_bin="$(mktemp -d)"
-  GOBIN="$sqlc_bin" go install \
+  # sqlc needs a newer Go than CI installs, and CI sets GOTOOLCHAIN=local.
+  # Allow the toolchain download for this one command only.
+  GOTOOLCHAIN=auto GOBIN="$sqlc_bin" go install \
     "github.com/sqlc-dev/sqlc/cmd/sqlc@v$sqlc_version"
   PATH="$sqlc_bin:$PATH"
   export PATH
