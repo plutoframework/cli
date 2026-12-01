@@ -3,6 +3,7 @@ package project
 import (
 	"bytes"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
@@ -331,6 +332,7 @@ func TestCandidateFactoryFilesUseEveryImport(t *testing.T) {
 		"machine":      machineFixture(t),
 		"system":       systemFixture(t),
 		"large single": largeFactoryFixture(t, 22),
+		"jobs":         manifestContractFixture(t),
 	}
 
 	for name, m := range fixtures {
@@ -392,5 +394,159 @@ func assertImportsUsed(t *testing.T, file string, source []byte) {
 		if !used[local] {
 			t.Errorf("%s imports %q but never uses it", file, importPath)
 		}
+	}
+}
+
+// TestCandidateRootCallsOnlyDeclaredGroupFunctions renders a manifest whose
+// jobs sit in a group that declares no operations, and requires every
+// per-group function the root factory calls to be declared in some rendered
+// factory file.
+func TestCandidateRootCallsOnlyDeclaredGroupFunctions(t *testing.T) {
+	m := manifestContractFixture(t)
+	m.Boundary.Mode = "candidate"
+
+	crossGroup := false
+
+	for _, job := range m.Jobs {
+		operation, ok := m.Operation(job.Operation)
+		if ok && operation.Group != job.Group {
+			crossGroup = true
+		}
+	}
+
+	if !crossGroup {
+		t.Fatal("fixture needs a job outside its operation group")
+	}
+
+	files, err := candidateManaged(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	declared := map[string]bool{}
+
+	for _, factory := range candidateFactoryPaths(m.Operations) {
+		source, ok := files[factory]
+		if !ok {
+			t.Fatalf("factory file %s is not rendered", factory)
+		}
+
+		assertImportsUsed(t, factory, source)
+
+		parsed, err := parser.ParseFile(
+			token.NewFileSet(),
+			factory,
+			source,
+			0,
+		)
+		if err != nil {
+			t.Fatalf("%s does not parse: %v", factory, err)
+		}
+
+		for _, declaration := range parsed.Decls {
+			if function, ok := declaration.(*ast.FuncDecl); ok {
+				declared[function.Name.Name] = true
+			}
+		}
+	}
+
+	parsed, err := parser.ParseFile(
+		token.NewFileSet(),
+		candidateRuntimeFile,
+		files[candidateRuntimeFile],
+		0,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prefixes := []string{
+		"buildCandidate",
+		"registerCandidate",
+		"bindCandidate",
+		"scheduleCandidate",
+	}
+	called := 0
+
+	ast.Inspect(parsed, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+
+		name, ok := call.Fun.(*ast.Ident)
+		if !ok {
+			return true
+		}
+
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(name.Name, prefix) {
+				called++
+
+				if !declared[name.Name] {
+					t.Errorf("root calls undeclared %s", name.Name)
+				}
+			}
+		}
+
+		return true
+	})
+
+	if called == 0 {
+		t.Fatal("root calls no per-group function")
+	}
+
+	if !declared["bindCandidateSalesHandlers"] {
+		t.Errorf("jobs are not bound in the shard of their operation group")
+	}
+}
+
+// TestCandidateSharedDependenciesAreBuiltOnce requires authored adapters and
+// the machine verifier and enroller to be constructed in the root factory
+// only, so every group reaches the same instances.
+func TestCandidateSharedDependenciesAreBuiltOnce(t *testing.T) {
+	fixtures := map[string]struct {
+		manifest Manifest
+		wants    []string
+	}{
+		"tenant jobs": {
+			manifest: tenantJobFixture(t),
+			wants:    []string{"NewAuthoredAdapters(pool)"},
+		},
+		"machine": {
+			manifest: machineFixture(t),
+			wants: []string{
+				"machineauth.NewVerifier(pool)",
+				"machineauth.NewEnroller(pool)",
+			},
+		},
+	}
+
+	for name, fixture := range fixtures {
+		t.Run(name, func(t *testing.T) {
+			files, err := candidateManaged(fixture.manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, want := range fixture.wants {
+				built := 0
+
+				for _, factory := range candidateFactoryPaths(
+					fixture.manifest.Operations,
+				) {
+					count := strings.Count(string(files[factory]), want)
+					built += count
+
+					if count > 0 && factory != candidateRuntimeFile {
+						t.Errorf("%s builds %s", factory, want)
+					}
+				}
+
+				if built != 1 {
+					t.Errorf("%s is built %d times, want once", want, built)
+				}
+			}
+		})
 	}
 }

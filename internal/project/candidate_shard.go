@@ -158,13 +158,27 @@ func candidateEndpointGroups(m Manifest) []string {
 	return candidateOperationGroups(operations)
 }
 
+// candidateJobShardGroup is the group whose shard binds a job: the group of
+// the job's operation, which always has a shard. The job's own group may
+// declare no operations.
+func candidateJobShardGroup(m Manifest, job Job) string {
+	if operation, ok := m.Operation(job.Operation); ok {
+		return operation.Group
+	}
+
+	return job.Group
+}
+
 // candidateHandlerGroups lists the groups that bind worker handlers: those
 // with a job or a tenant job.
 func candidateHandlerGroups(m Manifest) []string {
 	operations := []Operation{}
 
 	for _, job := range m.Jobs {
-		operations = append(operations, Operation{Group: job.Group})
+		operations = append(
+			operations,
+			Operation{Group: candidateJobShardGroup(m, job)},
+		)
 	}
 
 	for _, operation := range m.Operations {
@@ -220,9 +234,9 @@ func checkCandidateShard(path string, source []byte) error {
 	return nil
 }
 
-// candidateShard renders the builder of one group: the same wiring the
-// monolithic factory held, over the dependencies the root factory passes in.
-func candidateShard(m Manifest, group string) ([]byte, error) {
+// candidateGroupWiring renders the operation wiring of one group, as a
+// builder body: it reports only the error.
+func candidateGroupWiring(m Manifest, group string) (string, error) {
 	resources := map[string]ResourceContract{}
 	for _, resource := range m.Resources {
 		resources[resource.ID()] = resource
@@ -250,7 +264,7 @@ func candidateShard(m Manifest, group string) ([]byte, error) {
 				operation,
 				index,
 			); err != nil {
-				return nil, err
+				return "", err
 			}
 		case operation.isMachine():
 			writeMachineOperation(&wiring, operation)
@@ -271,7 +285,21 @@ func candidateShard(m Manifest, group string) ([]byte, error) {
 
 	// The wiring is written for the constructor of the monolithic factory;
 	// a builder only reports the error.
-	body := strings.ReplaceAll(wiring.String(), "return nil, err", "return err")
+	return strings.ReplaceAll(
+		wiring.String(),
+		"return nil, err",
+		"return err",
+	), nil
+}
+
+// candidateShard renders the builder of one group: the same wiring the
+// monolithic factory held, over the dependencies the root factory passes in.
+func candidateShard(m Manifest, group string) ([]byte, error) {
+	body, err := candidateGroupWiring(m, group)
+	if err != nil {
+		return nil, err
+	}
+
 	prologue := candidateShardPrologue(m, body)
 
 	name := candidateBuilderName(group)
@@ -296,6 +324,35 @@ func candidateShard(m Manifest, group string) ([]byte, error) {
 	return candidateWithImports(m, source.Bytes())
 }
 
+// candidateSharedNames are the dependencies the root factory builds once,
+// beyond the plain shared ones, when a group's wiring uses them.
+var candidateSharedNames = []string{
+	"adapters",
+	"machineVerifier",
+	"machineEnroller",
+}
+
+// candidateSharedUsage reports which shared dependencies any group uses.
+func candidateSharedUsage(m Manifest) (map[string]bool, error) {
+	usage := map[string]bool{}
+
+	for _, group := range candidateOperationGroups(m.Operations) {
+		body, err := candidateGroupWiring(m, group)
+		if err != nil {
+			return nil, err
+		}
+
+		used, _ := candidateIdentifiers([]byte(body))
+		for _, name := range candidateSharedNames {
+			if used[name] {
+				usage[name] = true
+			}
+		}
+	}
+
+	return usage, nil
+}
+
 // candidateShardPrologue declares exactly the shared dependencies, machines
 // and adapters the wiring of one group uses, under the names the wiring
 // expects.
@@ -304,20 +361,12 @@ func candidateShardPrologue(m Manifest, body string) string {
 
 	var extras strings.Builder
 
-	if used["adapters"] {
-		extras.WriteString("\tadapters := NewAuthoredAdapters(pool)\n")
-	}
-
-	if used["machineVerifier"] {
-		extras.WriteString(
-			"\tmachineVerifier := machineauth.NewVerifier(pool)\n",
-		)
-	}
-
-	if used["machineEnroller"] {
-		extras.WriteString(
-			"\tmachineEnroller := machineauth.NewEnroller(pool)\n",
-		)
+	// Authored adapters, the machine verifier and the enroller are built once
+	// by the root factory and shared by every group.
+	for _, name := range candidateSharedNames {
+		if used[name] {
+			fmt.Fprintf(&extras, "\t%[1]s := b.%[1]s\n", name)
+		}
 	}
 
 	for _, resource := range m.Resources {
@@ -669,7 +718,7 @@ func writeCandidateGroupHandlers(
 	var body bytes.Buffer
 
 	for index, job := range m.Jobs {
-		if job.Group != group {
+		if candidateJobShardGroup(m, job) != group {
 			continue
 		}
 

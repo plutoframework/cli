@@ -16,6 +16,12 @@ func candidateRuntime(m Manifest) ([]byte, error) {
 	var source bytes.Buffer
 
 	local := m.Capabilities.LocalCredentials
+
+	shared, err := candidateSharedUsage(m)
+	if err != nil {
+		return nil, err
+	}
+
 	authoredGroups := map[string]bool{}
 
 	for _, operation := range m.Operations {
@@ -63,10 +69,22 @@ type candidateBuild struct {
 	authorizer     *rbac.Authorizer
 	authentication transport.Authentication
 	memberships    *identity.Memberships
-}
-
 `,
 	)
+
+	if shared["adapters"] {
+		source.WriteString("\tadapters AuthoredAdapters\n")
+	}
+
+	if shared["machineVerifier"] {
+		source.WriteString("\tmachineVerifier *machineauth.Verifier\n")
+	}
+
+	if shared["machineEnroller"] {
+		source.WriteString("\tmachineEnroller *machineauth.Enroller\n")
+	}
+
+	source.WriteString("}\n\n")
 	source.WriteString(
 		`func (r *CandidateRuntime) Handler() http.Handler {
 	return r.candidateRuntimeHandler
@@ -194,6 +212,23 @@ func NewCandidateRuntime(
 	)
 
 	groups := candidateOperationGroups(m.Operations)
+
+	if shared["adapters"] {
+		source.WriteString("\n\tadapters := NewAuthoredAdapters(pool)\n")
+	}
+
+	if shared["machineVerifier"] {
+		source.WriteString(
+			"\n\tmachineVerifier := machineauth.NewVerifier(pool)\n",
+		)
+	}
+
+	if shared["machineEnroller"] {
+		source.WriteString(
+			"\n\tmachineEnroller := machineauth.NewEnroller(pool)\n",
+		)
+	}
+
 	if len(groups) > 0 {
 		source.WriteString(
 			`
@@ -207,9 +242,16 @@ func NewCandidateRuntime(
 		authorizer:     authorizer,
 		authentication: authentication,
 		memberships:    memberships,
-	}
 `,
 		)
+
+		for _, name := range candidateSharedNames {
+			if shared[name] {
+				fmt.Fprintf(&source, "\t\t%[1]s: %[1]s,\n", name)
+			}
+		}
+
+		source.WriteString("\t}\n")
 	}
 
 	for _, group := range groups {
