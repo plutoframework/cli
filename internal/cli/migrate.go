@@ -19,6 +19,7 @@ func migrateCommand(options Options) *cobra.Command {
 		target    string
 		contracts string
 		dry       bool
+		repin     bool
 	)
 
 	command := &cobra.Command{
@@ -30,8 +31,12 @@ func migrateCommand(options Options) *cobra.Command {
 			"as manual items (file:line, reason, action) and the command " +
 			"exits\nnonzero while any remain. Applying requires a clean Git " +
 			"tree, then runs\ngo mod tidy, OpenAPI generation, pluto fmt, " +
-			"pluto architecture check and\npluto vet.",
-		Example: "  pluto migrate --to candidate --dry-run " +
+			"pluto architecture check and\npluto vet.\n\nWith --repin, an " +
+			"application already on the candidate profile moves the pins " +
+			"of\nthe libraries named by --candidate-<lib>-" +
+			"revision to new full commits; other\nlibraries keep their pins.",
+		Example: "  pluto migrate --repin --candidate-core-revision <commit> " +
+			"--dry-run\n  pluto migrate --to candidate --dry-run " +
 			"--candidate-auth-source /src/pluto-auth ...\n  pluto migrate " +
 			"--to candidate --contracts contracts.toml " +
 			"--candidate-auth-revision <commit> ...",
@@ -51,6 +56,16 @@ func migrateCommand(options Options) *cobra.Command {
 				}
 			}
 
+			if repin {
+				if target != "" || contracts != "" {
+					return fmt.Errorf(
+						"--repin cannot be combined with --to or --contracts",
+					)
+				}
+
+				return repinCandidate(cmd, options, root, sources, dry)
+			}
+
 			if project.CandidateRevisionsRequested(sources) {
 				if target != migrate.ProfileCandidate {
 					return fmt.Errorf(
@@ -61,7 +76,7 @@ func migrateCommand(options Options) *cobra.Command {
 				sources.Mode = migrate.ProfileCandidate
 			}
 
-			pinned, sums, err := pinCandidateProfile(cmd.Context(), sources)
+			pinned, sums, err := options.pinner(cmd.Context(), sources)
 			if err != nil {
 				return err
 			}
@@ -145,6 +160,14 @@ func migrateCommand(options Options) *cobra.Command {
 			"[[effects]], [[roles]] and job budgets",
 	)
 	flags.BoolVar(
+		&repin,
+		"repin",
+		false,
+		"Move pinned candidate libraries of an app already on the "+
+			"candidate profile to the given --candidate-<lib>-revision "+
+			"commits (pins, go.mod and go.sum together)",
+	)
+	flags.BoolVar(
 		&dry,
 		"dry-run",
 		false,
@@ -155,9 +178,12 @@ func migrateCommand(options Options) *cobra.Command {
 }
 
 func reportPlan(out io.Writer, plan *migrate.Plan) {
-	if len(plan.Steps) == 0 {
+	switch {
+	case plan.Title != "":
+		fmt.Fprintln(out, plan.Title)
+	case len(plan.Steps) == 0:
 		fmt.Fprintf(out, "Generating %s\n", plan.To)
-	} else {
+	default:
 		fmt.Fprintf(out, "Migrating %s -> %s\n", plan.From, plan.To)
 	}
 
