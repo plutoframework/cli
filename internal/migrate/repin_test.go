@@ -218,3 +218,44 @@ func TestRepinRejectsPublishedApplication(t *testing.T) {
 		t.Fatalf("published app re-pinned: %v", err)
 	}
 }
+
+// A re-pinned application that still carries the single-file factory an
+// earlier CLI generated must retire it, as regeneration does.
+func TestRepinRetiresTheSingleFileFactory(t *testing.T) {
+	root := pinnedApplication(t)
+	name := project.CandidateLegacyFactory
+
+	writeTree(t, root, map[string]string{name: "package app\n"})
+
+	lock, _, err := project.ReadLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lock[name] = project.SourceDigest(name, []byte("package app\n"))
+
+	writeTree(t, root, map[string]string{
+		project.LockPath: string(lock.Render()),
+	})
+
+	plan, err := Repin(root, repinnedCore(t, root), []byte(repinCoreSum))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if plan.Blocked || len(plan.Manual) != 0 {
+		t.Fatalf("repin needs no manual step: %+v", plan.Manual)
+	}
+
+	if !plan.Deletes[name] {
+		t.Fatalf("the single-file factory is kept: %+v", plan.Deletes)
+	}
+
+	if err := Write(plan); err != nil {
+		t.Fatal(err)
+	}
+
+	if readTree(t, root, name) != "<missing>" {
+		t.Fatal("the single-file factory remains after the re-pin")
+	}
+}
