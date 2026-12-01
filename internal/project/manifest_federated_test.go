@@ -1,6 +1,7 @@
 package project
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -388,6 +389,53 @@ func TestFederatedDocumentsAndSQLChecks(t *testing.T) {
 	agents := string(federated["AGENTS.md"])
 	if !strings.Contains(agents, "Federated enrollment") {
 		t.Fatal("documents omit the declared federation")
+	}
+
+	for _, want := range []string{
+		`trust = "create"`,
+		`"list"`,
+		`"delete"`,
+		"generated",
+		"admin_resource",
+		"idempotency",
+		"fixed fields",
+	} {
+		if !strings.Contains(agents, want) {
+			t.Fatalf("generated AGENTS.md omits %q", want)
+		}
+	}
+
+	for _, stale := range []string{
+		"tx.CreateTrust",
+		"tx.ListTrusts",
+		"tx.DeleteTrust",
+		"authored operations",
+	} {
+		if strings.Contains(agents, stale) {
+			t.Fatalf("generated AGENTS.md still says %q", stale)
+		}
+	}
+
+	candidate, err := os.ReadFile("../../docs/CANDIDATE.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, stale := range []string{
+		"tx.CreateTrust",
+		"tx.ListTrusts",
+		"tx.DeleteTrust",
+		"`ListTrusts`",
+	} {
+		if strings.Contains(string(candidate), stale) {
+			t.Fatalf("CANDIDATE.md still says %q", stale)
+		}
+	}
+
+	for _, want := range []string{`trust = "create"`, "trustShapes"} {
+		if !strings.Contains(string(candidate), want) {
+			t.Fatalf("CANDIDATE.md omits %q", want)
+		}
 	}
 
 	protected := func(m Manifest) []string {

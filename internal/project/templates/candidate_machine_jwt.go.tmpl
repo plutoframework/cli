@@ -383,8 +383,9 @@ func (k jwk) parse() (signingKey, bool) {
 // separate budget bounds the fetches of all issuers together, so many
 // registered issuers (or the eviction of a per-issuer record) cannot raise
 // the total rate. Each tenant also has its own share of that budget, so one
-// tenant registering many issuers cannot use up the fetches of the others. A cached key set is never used longer than ttl plus maxStale
-// after its last successful fetch, whether or not the issuer is reachable.
+// tenant registering many issuers cannot use up the fetches of the others.
+// A cached key set is never used longer than ttl plus maxStale after its last
+// successful fetch, whether or not the issuer is reachable.
 type jwksCache struct {
 	client   *http.Client
 	clock    func() time.Time
