@@ -37,7 +37,7 @@ func requireSQLC(t *testing.T) {
 	probe.Dir = t.TempDir()
 
 	if out, err := probe.CombinedOutput(); err != nil {
-		t.Skipf(
+		t.Fatalf(
 			"sqlc at %s is not runnable outside the repository "+
 				"(unresolved version-manager shim?): %v: %s",
 			path, err, strings.TrimSpace(string(out)),
