@@ -164,6 +164,11 @@ func recordLock(root string, files map[string][]byte) error {
 		}
 	}
 
+	// The single-file factory is retired once the root factory is written.
+	if _, rendered := files[candidateRuntimeFile]; rendered {
+		delete(lock, CandidateLegacyFactory)
+	}
+
 	file := root + "/" + LockPath
 	if err := os.MkdirAll(path.Dir(file), 0o755); err != nil {
 		return err

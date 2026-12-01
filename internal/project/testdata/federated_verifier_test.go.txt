@@ -1,0 +1,435 @@
+package machineauth
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func mk(t *testing.T, alg, kid string, claims map[string]any, sign func([]byte) []byte) string {
+	h, _ := json.Marshal(map[string]any{"alg": alg, "kid": kid})
+	c, _ := json.Marshal(claims)
+	in := b64(h) + "." + b64(c)
+	return in + "." + b64(sign([]byte(in)))
+}
+
+func base(now time.Time) map[string]any {
+	return map[string]any{"iss": "https://x.test", "sub": "repo:a/b", "aud": "app", "jti": "j1",
+		"exp": now.Add(time.Hour).Unix(), "nbf": now.Add(-time.Minute).Unix(), "iat": now.Unix()}
+}
+
+// Every accepted algorithm verifies with its own key family only; none, HMAC
+// and unknown algorithms are refused before any key is looked up, and time
+// and identifier claims are enforced.
+func TestFederatedTokenVerification(t *testing.T) {
+	now := time.Now()
+	rk, _ := rsa.GenerateKey(rand.Reader, 2048)
+	ek, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	rs := mk(t, "RS256", "k", base(now), func(m []byte) []byte {
+		s := sha256.Sum256(m)
+		sig, _ := rsa.SignPKCS1v15(rand.Reader, rk, crypto.SHA256, s[:])
+		return sig
+	})
+	es := mk(t, "ES256", "k", base(now), func(m []byte) []byte {
+		s := sha256.Sum256(m)
+		r, ss, _ := ecdsa.Sign(rand.Reader, ek, s[:])
+		out := make([]byte, 64)
+		r.FillBytes(out[:32])
+		ss.FillBytes(out[32:])
+		return out
+	})
+	ed := mk(t, "EdDSA", "k", base(now), func(m []byte) []byte { return ed25519.Sign(priv, m) })
+
+	for name, c := range map[string]struct {
+		raw string
+		key crypto.PublicKey
+	}{"rs": {rs, &rk.PublicKey}, "es": {es, &ek.PublicKey}, "ed": {ed, pub}} {
+		tok, err := parseToken(c.raw)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if !tok.verify(c.key) {
+			t.Fatal(name, "verify")
+		}
+		if err := tok.checkTime(now, time.Second); err != nil {
+			t.Fatal(name, err)
+		}
+	}
+	// cross key
+	tok, _ := parseToken(rs)
+	if tok.verify(pub) || tok.verify(&ek.PublicKey) {
+		t.Fatal("cross")
+	}
+	// tamper
+	tok, _ = parseToken(ed)
+	tok.signature[0] ^= 1
+	if tok.verify(pub) {
+		t.Fatal("tamper")
+	}
+	// none and HS256
+	for _, alg := range []string{"none", "HS256", "NONE", ""} {
+		raw := mk(t, alg, "k", base(now), func([]byte) []byte { return nil })
+		_, err := parseToken(raw)
+		var r rejection
+		if !errors.As(err, &r) || r.reason != reasonAlgorithm {
+			t.Fatal(alg, err)
+		}
+	}
+	// time
+	c := base(now)
+	c["exp"] = now.Add(-time.Hour).Unix()
+	tk, _ := parseToken(mk(t, "EdDSA", "k", c, func(m []byte) []byte { return ed25519.Sign(priv, m) }))
+	if err := tk.checkTime(now, time.Second); err == nil || !strings.Contains(err.Error(), reasonExpired) {
+		t.Fatal(err)
+	}
+	c = base(now)
+	c["nbf"] = now.Add(time.Hour).Unix()
+	tk, _ = parseToken(mk(t, "EdDSA", "k", c, func(m []byte) []byte { return ed25519.Sign(priv, m) }))
+	if err := tk.checkTime(now, time.Second); err == nil || !strings.Contains(err.Error(), reasonNotYetValid) {
+		t.Fatal(err)
+	}
+	c = base(now)
+	delete(c, "jti")
+	if _, err := parseToken(mk(t, "EdDSA", "k", c, func(m []byte) []byte { return ed25519.Sign(priv, m) })); err == nil {
+		t.Fatal("jti")
+	}
+	c = base(now)
+	c["aud"] = []string{"a", "b"}
+	tk, err := parseToken(mk(t, "EdDSA", "k", c, func(m []byte) []byte { return ed25519.Sign(priv, m) }))
+	if err != nil || len(tk.audiences) != 2 {
+		t.Fatal(err)
+	}
+	if _, err := parseToken("a.b"); err == nil {
+		t.Fatal("parts")
+	}
+	if _, err := parseToken(strings.Repeat("a", 9000)); err == nil {
+		t.Fatal("big")
+	}
+}
+
+// Match rules are exact or prefix, and a trust entry is checked against the
+// declaration it is created under.
+func TestFederatedRulesAndEntries(t *testing.T) {
+	if !matchPattern("repo:a/*", "repo:a/b") || matchPattern("repo:a/*", "repo:b/b") || !matchPattern("x", "x") || matchPattern("x", "xy") {
+		t.Fatal("pattern")
+	}
+	cfg := federatedConfig{audience: "app", roles: []string{"admin"}}
+	good := TrustInput{Issuer: "https://i.test", Subject: "a", Role: "admin"}
+	if out, err := good.validate(cfg); err != nil || out.Audience != "app" {
+		t.Fatal(err)
+	}
+	bad := []TrustInput{
+		{Issuer: "http://i.test", Subject: "a", Role: "admin"},
+		{Issuer: "https://i.test", Subject: "*", Role: "admin"},
+		{Issuer: "https://i.test", Subject: "", Role: "admin"},
+		{Issuer: "https://i.test", Subject: "a", Role: "root"},
+		{Issuer: "https://i.test", Subject: "a", Role: "admin", Claims: map[string]string{"sub": "x"}},
+		{Issuer: "https://i.test", Subject: "a", Role: "admin", Claims: map[string]string{"a": "*"}},
+		{Issuer: "https://u@i.test", Subject: "a", Role: "admin"},
+		{Issuer: "https://i.test", Audience: "a b", Subject: "a", Role: "admin"},
+	}
+	for i, in := range bad {
+		if _, err := in.validate(cfg); !errors.Is(err, ErrInvalidTrust) {
+			t.Fatal(i, err)
+		}
+	}
+}
+
+type issuer struct {
+	srv  *httptest.Server
+	keys atomic.Value
+	hits atomic.Int64
+}
+
+func newIssuer(t *testing.T) *issuer {
+	is := &issuer{}
+	mux := http.NewServeMux()
+	is.srv = httptest.NewTLSServer(mux)
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		is.hits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": is.srv.URL, "jwks_uri": is.srv.URL + "/jwks"})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": is.keys.Load()})
+	})
+	t.Cleanup(is.srv.Close)
+	return is
+}
+
+func edjwk(kid string, pub ed25519.PublicKey) map[string]string {
+	return map[string]string{"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": b64(pub), "use": "sig"}
+}
+
+// A key set is cached, a new key id refetches once per interval and repeated
+// unknown key ids cannot amplify into fetches.
+func TestFederatedKeySetRotation(t *testing.T) {
+	is := newIssuer(t)
+	p1, _, _ := ed25519.GenerateKey(rand.Reader)
+	p2, _, _ := ed25519.GenerateKey(rand.Reader)
+	is.keys.Store([]any{edjwk("k1", p1)})
+
+	now := time.Now()
+	c := newJWKSCache()
+	c.client = is.srv.Client()
+	c.clock = func() time.Time { return now }
+	c.refetch = time.Minute
+	ctx := context.Background()
+
+	k, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1")
+	if err != nil || !k.(ed25519.PublicKey).Equal(p1) {
+		t.Fatal(err)
+	}
+	if is.hits.Load() != 1 {
+		t.Fatal(is.hits.Load())
+	}
+	// cached
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err != nil || is.hits.Load() != 1 {
+		t.Fatal("cache")
+	}
+	// rotation, but too soon: unknown, no fetch
+	is.keys.Store([]any{edjwk("k1", p1), edjwk("k2", p2)})
+	for i := 0; i < 5; i++ {
+		if _, err := c.key(ctx, is.srv.URL, "k2", "EdDSA", "t1"); err == nil {
+			t.Fatal("expected rate limit")
+		}
+	}
+	if is.hits.Load() != 1 {
+		t.Fatal("amplified", is.hits.Load())
+	}
+	now = now.Add(2 * time.Minute)
+	k, err = c.key(ctx, is.srv.URL, "k2", "EdDSA", "t1")
+	if err != nil || !k.(ed25519.PublicKey).Equal(p2) || is.hits.Load() != 2 {
+		t.Fatal(err, is.hits.Load())
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := c.key(ctx, is.srv.URL, "zzz", "EdDSA", "t1"); err == nil {
+			t.Fatal("unknown")
+		}
+	}
+	if is.hits.Load() != 2 {
+		t.Fatal("amplified2", is.hits.Load())
+	}
+	// alg mismatch
+	if _, err := c.key(ctx, is.srv.URL, "k2", "RS256", "t1"); err == nil {
+		t.Fatal("alg")
+	}
+}
+
+// The default client never contacts loopback, private or link-local
+// addresses.
+func TestFederatedFetchGuard(t *testing.T) {
+	is := newIssuer(t)
+	c := newJWKSCache() // default guarded client refuses loopback
+	_, err := c.key(context.Background(), is.srv.URL, "k", "EdDSA", "t1")
+	if err == nil || is.hits.Load() != 0 {
+		t.Fatal("loopback allowed", err, is.hits.Load())
+	}
+	for _, ip := range []string{"127.0.0.1", "10.1.2.3", "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "0.0.0.0", "192.168.0.1"} {
+		if !blockedAddress(net.ParseIP(ip)) {
+			t.Fatal(ip)
+		}
+	}
+	if blockedAddress(net.ParseIP("8.8.8.8")) || blockedAddress(net.ParseIP("2606:4700::1111")) {
+		t.Fatal("public blocked")
+	}
+}
+
+// A tenant-bound audience cannot be produced by another tenant: the tenant id
+// is escaped, so the last colon always separates the audience from the
+// tenant, and an entry that is not bound to its own tenant is never admitted.
+func TestFederatedTenantAudience(t *testing.T) {
+	seen := map[string]string{}
+	for _, audience := range []string{"app", "app:x", "app:x:acme", "a:b"} {
+		for _, tenant := range []string{"acme", "x:acme", "x", "a:b", "b", "acme:x", "a b", "a+b"} {
+			got := tenantAudience(audience, tenant)
+			if other, taken := seen[got]; taken && other != tenant {
+				t.Fatalf("%q is the audience of tenants %q and %q", got, other, tenant)
+			}
+			seen[got] = tenant
+		}
+	}
+	if tenantAudience("app:x", "acme") == tenantAudience("app", "x:acme") {
+		t.Fatal("tenant ids with a colon collide")
+	}
+
+	acme := trustRow{id: "1", tenant: "acme", audience: tenantAudience("app", "acme"), subject: "repo:*", role: "r"}
+	globex := trustRow{id: "2", tenant: "globex", audience: tenantAudience("app", "globex"), subject: "repo:*", role: "r"}
+	forged := trustRow{id: "3", tenant: "acme", audience: tenantAudience("app", "globex"), subject: "repo:*", role: "r"}
+	tok := token{subject: "repo:a", audiences: []string{globex.audience}}
+
+	// A foreign entry that overlaps on the subject neither blocks nor
+	// captures: only the entry of the audience's tenant matches.
+	matches, err := admitting([]trustRow{acme, globex}, tok)
+	if err != nil || len(matches) != 1 || matches[0].tenant != "globex" {
+		t.Fatal(matches, err)
+	}
+	if _, err := admitting([]trustRow{acme}, tok); err == nil {
+		t.Fatal("another tenant's entry admitted the token")
+	}
+	// A row that is not bound to its own tenant never admits.
+	if _, err := admitting([]trustRow{forged}, tok); err == nil {
+		t.Fatal("an unbound entry admitted the token")
+	}
+	// Naming two tenants' audiences is ambiguous, never a choice.
+	both := token{subject: "repo:a", audiences: []string{acme.audience, globex.audience}}
+	if _, err := admitting([]trustRow{acme, globex}, both); err == nil || !strings.Contains(err.Error(), reasonAmbiguous) {
+		t.Fatal("a token naming two tenants was assigned", err)
+	}
+}
+
+// A key set is never used longer than ttl plus maxStale after its last
+// successful fetch, even while the issuer is down; the shared budget bounds
+// fetches over all issuers.
+func TestFederatedKeySetStalenessAndBudget(t *testing.T) {
+	is := newIssuer(t)
+	p1, _, _ := ed25519.GenerateKey(rand.Reader)
+	is.keys.Store([]any{edjwk("k1", p1)})
+
+	now := time.Now()
+	c := newJWKSCache()
+	c.client = is.srv.Client()
+	c.clock = func() time.Time { return now }
+	c.ttl = time.Minute
+	c.refetch = 10 * time.Second
+	c.maxStale = 5 * time.Minute
+	ctx := context.Background()
+
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The issuer goes away: the cached key keeps working for a while ...
+	is.srv.Close()
+	now = now.Add(3 * time.Minute)
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err != nil {
+		t.Fatal("a recent key set should survive a failed refresh", err)
+	}
+
+	// ... and not past the hard limit, however many refreshes fail.
+	now = now.Add(4 * time.Minute)
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err == nil {
+		t.Fatal("a withdrawn key was trusted past the maximum staleness")
+	}
+	now = now.Add(time.Hour)
+	if _, err := c.key(ctx, is.srv.URL, "k1", "EdDSA", "t1"); err == nil {
+		t.Fatal("a withdrawn key was trusted long after the limit")
+	}
+
+	// The shared budget spans issuers.
+	b := newJWKSCache()
+	b.clock = func() time.Time { return now }
+	b.burst = 3
+	for i := 0; i < 3; i++ {
+		if !b.allowFetch(now, "t1") {
+			t.Fatal("budget exhausted early", i)
+		}
+	}
+	if b.allowFetch(now, "t1") {
+		t.Fatal("the shared fetch budget did not bound fetches")
+	}
+	if !b.allowFetch(now.Add(2*fetchBudgetWindow), "t1") {
+		t.Fatal("the budget did not recover")
+	}
+}
+
+// The trust methods of a transaction work only inside the declared admin
+// resource of the principal: any other resource, an empty resource, a
+// principal without federation and a principal without an admin resource are
+// all refused, so a trust method called from another operation fails with
+// ErrTrustForbidden in the generated scope.
+func TestFederatedTrustAdminGate(t *testing.T) {
+	federated["p.Fed"] = federatedConfig{adminResource: "p.trust"}
+	federated["p.Bare"] = federatedConfig{}
+
+	defer delete(federated, "p.Fed")
+	defer delete(federated, "p.Bare")
+
+	if !TrustAdminAllowed("p.Fed", "p.trust") {
+		t.Fatal("the admin resource was refused")
+	}
+
+	for _, refused := range [][2]string{
+		{"p.Fed", "p.other"},
+		{"p.Fed", ""},
+		{"p.Fed", "p.trust.extra"},
+		{"p.Bare", ""},
+		{"p.Bare", "p.trust"},
+		{"p.Unknown", "p.trust"},
+		{"", ""},
+	} {
+		if TrustAdminAllowed(refused[0], refused[1]) {
+			t.Fatalf("%v administered trust outside its resource", refused)
+		}
+	}
+}
+
+// One tenant registering many issuers uses only its own share of the fetch
+// budget: another tenant's key sets can still refresh.
+func TestFederatedTenantFetchShare(t *testing.T) {
+	now := time.Now()
+	b := newJWKSCache()
+	b.clock = func() time.Time { return now }
+	b.tenantBurst = 4
+
+	for i := 0; i < 4; i++ {
+		if !b.allowFetch(now, "noisy") {
+			t.Fatal("share exhausted early", i)
+		}
+	}
+
+	if b.allowFetch(now, "noisy") {
+		t.Fatal("a tenant exceeded its share of the fetch budget")
+	}
+
+	if !b.allowFetch(now, "quiet") {
+		t.Fatal("a noisy tenant starved another tenant")
+	}
+
+	if !b.allowFetch(now.Add(2*fetchBudgetWindow), "noisy") {
+		t.Fatal("the tenant share did not recover")
+	}
+}
+
+// A consumed token id is kept past the last moment checkTime still accepts
+// the token, whatever leeway the composition configured; otherwise the purge
+// of expired ids would let a replay through.
+func TestFederatedTokenIDRetention(t *testing.T) {
+	now := time.Now()
+	tok := token{expires: now.Add(time.Hour)}
+
+	for _, leeway := range []time.Duration{
+		time.Second, defaultLeeway, 2 * time.Minute, 30 * time.Minute,
+	} {
+		last := tok.expires.Add(leeway)
+		if err := tok.checkTime(last, leeway); err != nil {
+			t.Fatal(leeway, "last accepted moment:", err)
+		}
+
+		if err := tok.checkTime(last.Add(time.Second), leeway); err == nil {
+			t.Fatal(leeway, "accepted after the leeway")
+		}
+
+		if retained := jtiRetention(tok, leeway); !retained.After(last) {
+			t.Fatal(leeway, "token id purged while still acceptable")
+		}
+	}
+}

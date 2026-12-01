@@ -568,12 +568,45 @@ mutations = [
         "nonce = EXCLUDED.nonce",
         "./internal/project#TestMachineManagedRender",
     ),
+    (
+        "federated issuer scheme",
+        "internal/project/manifest_federated.go",
+        'parsed.Scheme != "https"',
+        'parsed.Scheme != "http"',
+        "./internal/project#TestFederatedManifestRejections",
+    ),
+    (
+        "federated role declaration",
+        "internal/project/manifest_federated.go",
+        "if !declared[role] {",
+        "if false {",
+        "./internal/project#TestFederatedManifestRejections",
+    ),
+    (
+        "federated algorithm allowlist",
+        "internal/project/templates/candidate_machine_jwt.go.tmpl",
+        'var allowedAlgs = map[string]bool{"RS256": true, "ES256": true, '
+        '"EdDSA": true}',
+        'var allowedAlgs = map[string]bool{"RS256": true, "ES256": true, '
+        '"EdDSA": true, "none": true}',
+        "./internal/project#TestFederatedManagedRender",
+    ),
+    (
+        "federated token replay protection",
+        "internal/project/templates/candidate_machine_federated.go.tmpl",
+        "ON CONFLICT DO NOTHING",
+        "ON CONFLICT (tenant_id, principal, issuer, jti) DO UPDATE SET "
+        "jti = EXCLUDED.jti",
+        "./internal/project#TestFederatedManagedRender",
+    ),
 ]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mutation_cases_device import cases as device_cases  # noqa: E402
+from mutation_cases_federated import cases as federated_cases  # noqa: E402
 
 mutations.extend(device_cases)
+mutations.extend(federated_cases)
 
 mutations.extend(
     [

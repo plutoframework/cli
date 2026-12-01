@@ -1,0 +1,837 @@
+package app_test
+
+import (
+	"net/http/httptest"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	machinestore "example.test/gwapp/internal/storage/machineauth"
+)
+
+// A workload presents an external token plus its own ed25519 key and becomes
+// an ordinary key-bound machine of the trust entry's tenant, with its role.
+func TestFederatedEnrollAndSign(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "fed@example.test")
+
+	f.mustTrust(t, org, "repo:acme/edge", map[string]string{
+		"environment": "prod",
+	})
+
+	private, public := gwKey(t)
+	response := f.exchange(f.token(t, "repo:acme/edge"), public)
+	f.expect(t, response, 200)
+
+	id := fedDecode(t, response).Data.MachineID
+	if id == "" {
+		t.Fatalf("no machine id: %s", response.Body.String())
+	}
+
+	for query, want := range map[string]string{
+		"SELECT org_id FROM gateways WHERE id = $1":     org.tenant,
+		"SELECT state FROM gateways WHERE id = $1":      "active",
+		"SELECT role FROM gateways WHERE id = $1":       fedRole,
+		"SELECT public_key FROM gateways WHERE id = $1": public,
+	} {
+		if got := f.scalar(t, query, id); got != want {
+			t.Fatalf("%s = %q, want %q", query, got, want)
+		}
+	}
+
+	// The key then authenticates through the existing machine path.
+	f.expect(t, f.heartbeat(t, private, id, 4), 200)
+
+	if f.scalar(t, "SELECT last_seq FROM gateways WHERE id = $1", id) != "4" {
+		t.Fatal("the federated machine did not act in its tenant")
+	}
+
+	// The same key cannot enroll a second machine.
+	f.expect(t, f.exchange(f.token(t, "repo:acme/edge"), public), 401)
+
+	if f.machines(t, org.tenant) != "1" {
+		t.Fatal("a key was bound twice")
+	}
+
+	// Host-issued single-use tokens keep working on a federated principal.
+	created := f.create(t, org, "edge-classic")
+	classicKey, classicPublic := gwKey(t)
+	f.expect(t, f.enrollGateway(created.Token, classicPublic), 200)
+	f.expect(t, f.heartbeat(t, classicKey, created.ID, 1), 200)
+}
+
+// Every way a token can fail enrolls nothing, and every failure is the same
+// answer to the caller.
+func TestFederatedRejections(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "reject@example.test")
+
+	f.mustTrust(t, org, "repo:acme/*", map[string]string{
+		"environment": "prod",
+	})
+
+	stranger := newFedIssuer(t)
+	strangerKey := stranger.addKey(t, "k1")
+	impostor := f.issuer.newKey(t, "k1")
+	_, public := gwKey(t)
+
+	mutate := func(change func(map[string]any)) string {
+		claims := f.claims("repo:acme/edge")
+		change(claims)
+
+		return f.issuer.sign(t, f.key, "ES256", claims)
+	}
+
+	strangerClaims := f.claims("repo:acme/edge")
+	strangerClaims["iss"] = stranger.url()
+
+	good := f.token(t, "repo:acme/edge")
+	segments := strings.Split(good, ".")
+	forged := strings.Join([]string{
+		segments[0],
+		base64.RawURLEncoding.EncodeToString(
+			[]byte(`{"iss":"` + f.issuer.url() + `","sub":"repo:acme/x",` +
+				`"aud":"` + f.audience + `","jti":"forged",` +
+				`"exp":` + fmt.Sprint(f.clock.Now().Add(time.Minute).Unix()) +
+				`,"environment":"prod"}`),
+		),
+		segments[2],
+	}, ".")
+
+	none := base64.RawURLEncoding.EncodeToString(
+		[]byte(`{"alg":"none","kid":"k1"}`),
+	) + "." + segments[1] + "."
+
+	cases := map[string]string{
+		"untrusted issuer": stranger.sign(
+			t, strangerKey, "ES256", strangerClaims,
+		),
+		"wrong audience": mutate(func(c map[string]any) {
+			c["aud"] = "https://other.example.test"
+		}),
+		"expired": mutate(func(c map[string]any) {
+			c["exp"] = f.clock.Now().Add(-time.Hour).Unix()
+		}),
+		"not yet valid": mutate(func(c map[string]any) {
+			c["nbf"] = f.clock.Now().Add(time.Hour).Unix()
+		}),
+		"issued in the future": mutate(func(c map[string]any) {
+			c["iat"] = f.clock.Now().Add(time.Hour).Unix()
+		}),
+		"lifetime too long": mutate(func(c map[string]any) {
+			c["exp"] = f.clock.Now().Add(72 * time.Hour).Unix()
+		}),
+		"subject does not match": mutate(func(c map[string]any) {
+			c["sub"] = "repo:other/edge"
+		}),
+		"claim does not match": mutate(func(c map[string]any) {
+			c["environment"] = "staging"
+		}),
+		"claim missing": mutate(func(c map[string]any) {
+			delete(c, "environment")
+		}),
+		"claim of another type": mutate(func(c map[string]any) {
+			c["environment"] = []string{"prod"}
+		}),
+		"no token id": mutate(func(c map[string]any) {
+			delete(c, "jti")
+		}),
+		"no expiry": mutate(func(c map[string]any) {
+			delete(c, "exp")
+		}),
+		"no audience": mutate(func(c map[string]any) {
+			delete(c, "aud")
+		}),
+		"signed by another key with the published id": f.issuer.sign(
+			t, impostor, "ES256", f.claims("repo:acme/edge"),
+		),
+		"signed with an unpublished key id": f.issuer.sign(
+			t, fedKey{kid: "nobody", private: impostor.private}, "ES256",
+			f.claims("repo:acme/edge"),
+		),
+		"payload changed after signing": forged,
+		"algorithm none":                none,
+		"algorithm HS256": f.issuer.sign(
+			t, f.key, "HS256", f.claims("repo:acme/edge"),
+		),
+		"algorithm RS512": f.issuer.sign(
+			t, f.key, "RS512", f.claims("repo:acme/edge"),
+		),
+		"algorithm of another family": f.issuer.sign(
+			t, f.key, "RS256", f.claims("repo:acme/edge"),
+		),
+		"not a token":      "nope",
+		"two segments":     "a.b",
+		"empty segments":   "..",
+		"oversized token":  strings.Repeat("a", 9000),
+		"host token shape": "plt_enr_" + strings.Repeat("A", 43),
+	}
+
+	for name, external := range cases {
+		got := f.exchange(external, public).Code
+		if got != 401 {
+			t.Fatalf("%s: status=%d want 401", name, got)
+		}
+	}
+
+	if f.machines(t, org.tenant) != "0" {
+		t.Fatal("a rejected exchange enrolled a machine")
+	}
+
+	// A bad public key is refused before the token is considered.
+	for name, key := range map[string]string{
+		"short":   "AAAA",
+		"padded":  public + "=",
+		"empty":   "",
+		"too big": strings.Repeat("A", 64),
+	} {
+		got := f.exchange(f.token(t, "repo:acme/edge"), key).Code
+		if got != 400 && got != 401 {
+			t.Fatalf("%s key: status=%d want 400 or 401", name, got)
+		}
+	}
+
+	if f.machines(t, org.tenant) != "0" {
+		t.Fatal("a bad key enrolled a machine")
+	}
+
+	// The same valid token enrolls once; its replay is refused.
+	valid := f.token(t, "repo:acme/edge")
+	f.expect(t, f.exchange(valid, public), 200)
+
+	_, again := gwKey(t)
+	f.expect(t, f.exchange(valid, again), 401)
+
+	if f.machines(t, org.tenant) != "1" {
+		t.Fatal("a replayed token enrolled a second machine")
+	}
+
+	if f.scalar(t, "SELECT count(*) FROM pluto_machine_federated_jtis") !=
+		"1" {
+		t.Fatal("expected exactly one consumed token id")
+	}
+}
+
+// A token is admitted only by the entries of the tenant its audience names.
+// An entry's audience ends with its own tenant, so another tenant's entry,
+// however broad its rules, neither blocks nor captures this tenant's workloads.
+func TestFederatedTrustBelongsToItsTenant(t *testing.T) {
+	f := fedSetup(t)
+	acme := f.org(t, "acme-fed@example.test")
+	globex := f.org(t, "globex-fed@example.test")
+
+	globexEntry := f.mustTrust(t, globex, "repo:globex/*", nil)
+
+	// Only globex trusts this workload, and the token names globex.
+	_, public := gwKey(t)
+	response := f.exchange(f.token(t, "repo:globex/edge"), public)
+	f.expect(t, response, 200)
+
+	id := fedDecode(t, response).Data.MachineID
+	if f.scalar(t, "SELECT org_id FROM gateways WHERE id = $1", id) !=
+		globex.tenant || f.machines(t, acme.tenant) != "0" {
+		t.Fatal("the machine was enrolled outside the trust entry's tenant")
+	}
+
+	// Acme registers a rule that covers globex's workloads on the shared
+	// issuer. It does not block globex's enrollments ...
+	f.mustTrust(t, acme, "repo:globex/*", nil)
+	f.audience = f.audienceOf(globex)
+
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:globex/other"), second), 200)
+
+	globexMachines := f.machines(t, globex.tenant)
+	acmeMachines := f.machines(t, acme.tenant)
+
+	if globexMachines != "2" || acmeMachines != "0" {
+		t.Fatal("a foreign overlapping entry changed the outcome")
+	}
+
+	// ... and it does not capture them: without globex's own entry the token
+	// admits nowhere.
+	f.untrust(t, globex, globexEntry)
+
+	_, third := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:globex/third"), third), 401)
+
+	if f.machines(t, acme.tenant) != "0" {
+		t.Fatal("another tenant's entry captured a workload")
+	}
+
+	// An explicit audience cannot reach another tenant's workloads: the
+	// tenant marker is appended to whatever acme names.
+	acmeSteal := f.trust(acme, acme.admin.session, map[string]any{
+		"issuer":   f.issuer.url(),
+		"subject":  "repo:globex/*",
+		"role":     fedRole,
+		"audience": f.audienceOf(globex),
+	})
+	f.expect(t, acmeSteal, 200)
+
+	if strings.Contains(acmeSteal.Body.String(),
+		`"audience":"`+f.audienceOf(globex)+`"`) {
+		t.Fatal("an entry was stored with another tenant's audience")
+	}
+
+	_, fourth := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:globex/fourth"), fourth), 401)
+
+	if f.machines(t, acme.tenant) != "0" {
+		t.Fatal("an explicit audience captured another tenant's workload")
+	}
+
+	// Acme's own workloads name acme's audience.
+	f.audience = f.audienceOf(acme)
+
+	_, fifth := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:globex/edge"), fifth), 200)
+
+	if f.machines(t, acme.tenant) != "1" {
+		t.Fatal("acme's own entry did not admit acme's workload")
+	}
+
+	// A token that names both tenants while both admit it is ambiguous and
+	// enrolls nowhere: the exchange never chooses between tenants.
+	f.mustTrust(t, globex, "repo:globex/*", nil)
+
+	claims := f.claims("repo:globex/edge")
+	claims["aud"] = []string{f.audienceOf(acme), f.audienceOf(globex)}
+
+	_, sixth := gwKey(t)
+	f.expect(t, f.exchange(
+		f.issuer.sign(t, f.key, "ES256", claims), sixth,
+	), 401)
+
+	if f.lastReason(t) != "ambiguous_trust" ||
+		f.machines(t, acme.tenant) != "1" ||
+		f.machines(t, globex.tenant) != "2" {
+		t.Fatal("an ambiguous token was assigned to a tenant")
+	}
+}
+
+// A token id is spent once for the principal and issuer, not once per
+// tenant: a token redeemed in one tenant cannot be redeemed in another.
+func TestFederatedReplayIsGlobal(t *testing.T) {
+	f := fedSetup(t)
+	acme := f.org(t, "acme-replay@example.test")
+	globex := f.org(t, "globex-replay@example.test")
+
+	acmeEntry := f.mustTrust(t, acme, "repo:shared/*", nil)
+
+	claims := f.claims("repo:shared/edge")
+	claims["aud"] = []string{f.audienceOf(acme), f.audienceOf(globex)}
+	both := f.issuer.sign(t, f.key, "ES256", claims)
+
+	// Only acme trusts the workload when the token is first redeemed.
+	_, first := gwKey(t)
+	f.expect(t, f.exchange(both, first), 200)
+
+	// Later globex trusts it and acme withdraws: globex's entry is now the
+	// only match, yet the token was already spent.
+	f.mustTrust(t, globex, "repo:shared/*", nil)
+	f.untrust(t, acme, acmeEntry)
+
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(both, second), 401)
+
+	if f.lastReason(t) != "replayed" || f.machines(t, globex.tenant) != "0" {
+		t.Fatalf("a token spent in one tenant enrolled in another: %s",
+			f.lastReason(t))
+	}
+}
+
+// Many tenants trust one widely used issuer. The lookup is narrowed by the
+// token's audience, so other tenants' entries never hide this tenant's, and
+// should more entries than the bound share an audience the exchange fails
+// closed rather than looking at some of them.
+func TestFederatedSharedIssuerScale(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "scale-fed@example.test")
+	f.mustTrust(t, org, "repo:acme/*", nil)
+
+	insert := `INSERT INTO pluto_machine_trust ` +
+		`(tenant_id, id, principal, issuer, audience, subject_match, ` +
+		`claims, role) ` +
+		`SELECT $1::text || n::text, 'trust_' || $1::text || n::text, ` +
+		`$2::text, $3::text, ` +
+		`CASE WHEN $5::boolean THEN $4::text ` +
+		`ELSE $4::text || ':' || $1::text || n::text END, ` +
+		`'repo:acme/*', '{}', $6::text ` +
+		`FROM generate_series(1, $7::int) AS n`
+
+	// 250 entries of other tenants, each with its own audience.
+	if _, err := f.admin.Exec(
+		t.Context(), insert,
+		"bulk-", gwPrincipal, f.issuer.url(), fedAudience, false, fedRole,
+		250,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	_, public := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/edge"), public), 200)
+
+	if f.machines(t, org.tenant) != "1" {
+		t.Fatal("other tenants' entries hid the tenant's own")
+	}
+
+	// 201 entries sharing the token's audience exceed the bound.
+	if _, err := f.admin.Exec(
+		t.Context(), insert,
+		"flood-", gwPrincipal, f.issuer.url(), f.audienceOf(org), true,
+		fedRole, 201,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/edge"), second), 401)
+
+	if f.lastReason(t) != "trust_overflow" || f.machines(t, org.tenant) != "1" {
+		t.Fatalf("an overfull lookup did not fail closed: %s",
+			f.lastReason(t))
+	}
+}
+
+// A key set is used for a bounded time after its last refresh: when the
+// issuer stops answering, a withdrawn key is not trusted indefinitely.
+func TestFederatedKeySetStaleness(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "stale-fed@example.test")
+	f.mustTrust(t, org, "repo:acme/*", nil)
+
+	_, first := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/one"), first), 200)
+
+	// The issuer goes away. Within the grace period the cached keys serve.
+	f.issuer.server.Close()
+	f.clock.Advance(30 * time.Minute)
+
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/two"), second), 200)
+
+	// Past the maximum staleness the key is no longer trusted.
+	f.clock.Advance(3 * time.Hour)
+
+	_, third := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/three"), third), 401)
+
+	if f.lastReason(t) != "key_unavailable" {
+		t.Fatalf("stale keys: reason %s", f.lastReason(t))
+	}
+}
+
+// Deleting an entry takes effect for the very next exchange.
+func TestFederatedTrustDeletion(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "delete-fed@example.test")
+	id := f.mustTrust(t, org, "repo:acme/*", nil)
+
+	_, first := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/one"), first), 200)
+
+	body, _ := json.Marshal(map[string]string{"id": id})
+	f.expect(t, f.call("POST", "/api/gateways/trust/delete", string(body),
+		org.admin.session, org.tenant), 200)
+
+	// No time passes: a cached entry or key would still admit this.
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/two"), second), 401)
+
+	if f.machines(t, org.tenant) != "1" {
+		t.Fatal("a deleted trust entry still enrolled a machine")
+	}
+
+	// A second delete is the same not found as an unknown entry.
+	f.expect(t, f.call("POST", "/api/gateways/trust/delete", string(body),
+		org.admin.session, org.tenant), 404)
+}
+
+// A key set is cached; a new key id triggers one refetch; unknown key ids
+// cannot make the server fetch more than once per interval.
+func TestFederatedKeyRotation(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "rotate-fed@example.test")
+	f.mustTrust(t, org, "repo:acme/*", nil)
+
+	enroll := func(key fedKey) int {
+		_, public := gwKey(t)
+
+		return f.exchange(
+			f.issuer.sign(t, key, "ES256", f.claims("repo:acme/edge")),
+			public,
+		).Code
+	}
+
+	if got := enroll(f.key); got != 200 || f.issuer.fetches.Load() != 1 {
+		t.Fatalf("first exchange: %d after %d fetches", got,
+			f.issuer.fetches.Load())
+	}
+
+	if got := enroll(f.key); got != 200 || f.issuer.fetches.Load() != 1 {
+		t.Fatalf("cached exchange: %d after %d fetches", got,
+			f.issuer.fetches.Load())
+	}
+
+	// The issuer rotates. Inside the refetch interval the new key is not yet
+	// known and nothing is fetched.
+	rotated := f.issuer.addKey(t, "k2")
+
+	for range 5 {
+		if got := enroll(rotated); got != 401 {
+			t.Fatalf("early rotated key: status=%d want 401", got)
+		}
+	}
+
+	if f.issuer.fetches.Load() != 1 {
+		t.Fatalf("unknown key ids fetched %d times", f.issuer.fetches.Load())
+	}
+
+	// After the interval one new key id triggers a refetch and succeeds.
+	f.clock.Advance(2 * time.Minute)
+
+	if got := enroll(rotated); got != 200 ||
+		f.issuer.fetches.Load() != 2 {
+		t.Fatalf("rotated exchange: %d after %d fetches", got,
+			f.issuer.fetches.Load())
+	}
+
+	// A stream of tokens naming key ids nobody published stays bounded.
+	unpublished := fedKey{kid: "nobody", private: rotated.private}
+
+	for range 10 {
+		if got := enroll(unpublished); got != 401 {
+			t.Fatalf("unknown key id: status=%d want 401", got)
+		}
+	}
+
+	if f.issuer.fetches.Load() != 2 {
+		t.Fatalf("repeated unknown key ids fetched %d times",
+			f.issuer.fetches.Load())
+	}
+
+	// An issuer nobody registered is never contacted.
+	stranger := newFedIssuer(t)
+	claims := f.claims("repo:acme/edge")
+	claims["iss"] = stranger.url()
+	strangerKey := stranger.addKey(t, "k1")
+
+	_, public := gwKey(t)
+	f.expect(t, f.exchange(
+		stranger.sign(t, strangerKey, "ES256", claims), public,
+	), 401)
+
+	if stranger.fetches.Load() != 0 {
+		t.Fatal("an unregistered issuer was contacted")
+	}
+}
+
+// Every attempt, accepted or refused, emits one event naming the outcome and
+// identifiers, and neither events nor logs ever hold the token or the key.
+func TestFederatedEvents(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "events-fed@example.test")
+	entry := f.mustTrust(t, org, "repo:acme/*", nil)
+
+	_, public := gwKey(t)
+	accepted := f.token(t, "repo:acme/edge")
+	f.expect(t, f.exchange(accepted, public), 200)
+
+	_, second := gwKey(t)
+	f.expect(t, f.exchange(accepted, second), 401)
+
+	expired := f.claims("repo:acme/edge")
+	expired["exp"] = f.clock.Now().Add(-time.Hour).Unix()
+	refused := f.issuer.sign(t, f.key, "ES256", expired)
+	f.expect(t, f.exchange(refused, second), 401)
+
+	stranger := f.claims("repo:acme/edge")
+	stranger["iss"] = "https://untrusted.example.test"
+	untrusted := f.issuer.sign(t, f.key, "ES256", stranger)
+	f.expect(t, f.exchange(untrusted, second), 401)
+
+	events := f.events.all()
+	if len(events) != 4 {
+		t.Fatalf("%d events for 4 attempts: %+v", len(events), events)
+	}
+
+	type expectation struct {
+		outcome string
+		reason  string
+	}
+
+	for index, want := range []expectation{
+		{machinestore.OutcomeEnrolled, ""},
+		{machinestore.OutcomeRejected, "replayed"},
+		{machinestore.OutcomeRejected, "expired"},
+		{machinestore.OutcomeRejected, "untrusted_issuer"},
+	} {
+		event := events[index]
+		if event.Outcome != want.outcome || event.Reason != want.reason ||
+			event.Principal != gwPrincipal || event.Issuer == "" ||
+			event.Subject != "repo:acme/edge" || event.JTIHash == "" {
+			t.Fatalf("event %d = %+v, want %+v", index, event, want)
+		}
+	}
+
+	if events[0].Tenant != org.tenant || events[0].TrustID != entry ||
+		events[0].MachineID == "" {
+		t.Fatalf("the accepted event misses identifiers: %+v", events[0])
+	}
+
+	for _, secret := range []string{
+		accepted, refused, untrusted, public, second,
+	} {
+		if strings.Contains(f.haystack(), secret) {
+			t.Fatal("a secret reached an event or log")
+		}
+	}
+
+	// The token signature and payload are as secret as the whole.
+	for _, segment := range strings.Split(accepted, ".")[1:] {
+		if strings.Contains(f.haystack(), segment) {
+			t.Fatal("a token segment reached an event or log")
+		}
+	}
+
+	for _, want := range []string{
+		`"event":"machine_federated_enroll"`,
+		`"outcome":"enrolled"`,
+		`"outcome":"rejected"`,
+		`"reason":"replayed"`,
+	} {
+		if !strings.Contains(f.logs.String(), want) {
+			t.Fatalf("the log misses %s", want)
+		}
+	}
+}
+
+// Federated attempts spend the same attempt budget as host-issued tokens.
+func TestFederatedEnrollRateLimit(t *testing.T) {
+	f := fedSetup(t)
+	_, public := gwKey(t)
+
+	// A host-issued token attempt and a federated attempt share one count.
+	classic := `{"token":"plt_enr_` + strings.Repeat("A", 43) +
+		`","public_key":"` + public + `"}`
+	f.expect(t, f.call("POST", "/api/gateways/enroll", classic, "", ""), 401)
+
+	for range 59 {
+		f.expect(t, f.exchange(f.token(t, "repo:acme/edge"), public), 401)
+	}
+
+	f.expect(t, f.exchange(f.token(t, "repo:acme/edge"), public), 429)
+	f.expect(t, f.call("POST", "/api/gateways/enroll", classic, "", ""), 429)
+
+	if f.scalar(t, "SELECT count(*) FROM gateways") != "0" {
+		t.Fatal("a limited attempt enrolled a machine")
+	}
+}
+
+// Trust entries are tenant data: no tenant lists, creates or deletes
+// another's, and the admin permission gates every operation.
+func TestFederatedTrustAdministration(t *testing.T) {
+	f := fedSetup(t)
+	acme := f.org(t, "acme-admin@example.test")
+	globex := f.org(t, "globex-admin@example.test")
+
+	acmeEntry := f.mustTrust(t, acme, "repo:acme/*", nil)
+	globexEntry := f.mustTrust(t, globex, "repo:globex/*", nil)
+
+	list := func(org gwOrg, cookie string) *httptest.ResponseRecorder {
+		return f.call("GET", "/api/gateways/trust", "", cookie, org.tenant)
+	}
+
+	listing := list(acme, acme.admin.session)
+	f.expect(t, listing, 200)
+
+	if !strings.Contains(listing.Body.String(), acmeEntry) ||
+		strings.Contains(listing.Body.String(), globexEntry) {
+		t.Fatalf("a tenant listed another's entries: %s",
+			listing.Body.String())
+	}
+
+	// A member of one tenant cannot name another tenant.
+	// A missing membership is refused as 401 or 403, as in the sibling
+	// fixtures; either way nothing is read or written.
+	refused := func(response *httptest.ResponseRecorder) {
+		t.Helper()
+
+		if response.Code != 401 && response.Code != 403 {
+			t.Fatalf("non-member status=%d want 401 or 403 %s",
+				response.Code, response.Body.String())
+		}
+	}
+
+	refused(list(globex, acme.admin.session))
+	refused(f.trust(globex, acme.admin.session, map[string]any{
+		"issuer": f.issuer.url(), "subject": "repo:intruder/*",
+		"role": fedRole,
+	}))
+
+	remove, _ := json.Marshal(map[string]string{"id": globexEntry})
+	refused(f.call("POST", "/api/gateways/trust/delete", string(remove),
+		acme.admin.session, globex.tenant))
+
+	// Another tenant's id inside one's own tenant is simply not found.
+	f.expect(t, f.call("POST", "/api/gateways/trust/delete", string(remove),
+		acme.admin.session, acme.tenant), 404)
+
+	if f.scalar(t, "SELECT count(*) FROM pluto_machine_trust "+
+		"WHERE id = $1", globexEntry) != "1" {
+		t.Fatal("a tenant deleted another tenant's entry")
+	}
+
+	// Trust administration needs the admin permission throughout: a viewer
+	// may neither list, create nor delete.
+	viewer := f.member(t, acme, "viewer-admin@example.test", "viewer")
+	f.expect(t, list(acme, viewer.session), 403)
+	f.expect(t, f.trust(acme, viewer.session, map[string]any{
+		"issuer": f.issuer.url(), "subject": "repo:viewer/*", "role": fedRole,
+	}), 403)
+
+	own, _ := json.Marshal(map[string]string{"id": acmeEntry})
+	f.expect(t, f.call("POST", "/api/gateways/trust/delete", string(own),
+		viewer.session, acme.tenant), 403)
+
+	// Anonymous callers do nothing.
+	f.expect(t, list(acme, ""), 401)
+
+	if f.scalar(t, "SELECT count(*) FROM pluto_machine_trust") != "2" {
+		t.Fatal("a refused operation changed trust entries")
+	}
+
+	// The declaration limits what an entry may say.
+	for name, entry := range map[string]map[string]any{
+		"http issuer": {
+			"issuer": "http://token.example.test", "subject": "a",
+			"role": fedRole,
+		},
+		"issuer with credentials": {
+			"issuer": "https://user:pass@token.example.test", "subject": "a",
+			"role": fedRole,
+		},
+		"undeclared role": {
+			"issuer": f.issuer.url(), "subject": "a", "role": "admin",
+		},
+		"unknown role": {
+			"issuer": f.issuer.url(), "subject": "a", "role": "root",
+		},
+		"empty subject": {
+			"issuer": f.issuer.url(), "subject": "", "role": fedRole,
+		},
+		"match everything": {
+			"issuer": f.issuer.url(), "subject": "*", "role": fedRole,
+		},
+		"registered claim rule": {
+			"issuer": f.issuer.url(), "subject": "a", "role": fedRole,
+			"claims": map[string]string{"aud": "x"},
+		},
+		"audience with spaces": {
+			"issuer": f.issuer.url(), "subject": "a", "role": fedRole,
+			"audience": "two words",
+		},
+	} {
+		got := f.trust(acme, acme.admin.session, entry).Code
+		if got != 400 && got != 422 {
+			t.Fatalf("%s: status=%d want 400 or 422", name, got)
+		}
+	}
+
+	if f.scalar(t, "SELECT count(*) FROM pluto_machine_trust") != "2" {
+		t.Fatal("an invalid entry was stored")
+	}
+}
+
+// Without the settings only generated code sets, the runtime role sees no
+// trust entries and no consumed token ids; the issuer lookup admits only the
+// entries of the named issuer.
+func TestFederatedRowLevelBoundaries(t *testing.T) {
+	f := fedSetup(t)
+	org := f.org(t, "rls-fed@example.test")
+	f.mustTrust(t, org, "repo:acme/*", nil)
+
+	_, public := gwKey(t)
+	f.expect(t, f.exchange(f.token(t, "repo:acme/edge"), public), 200)
+
+	count := func(query string, args ...any) int {
+		t.Helper()
+
+		var n int
+
+		if err := f.runtime.QueryRow(
+			t.Context(), query, args...,
+		).Scan(&n); err != nil {
+			t.Fatal(query, err)
+		}
+
+		return n
+	}
+
+	for _, table := range []string{
+		"pluto_machine_trust",
+		"pluto_machine_trust_lookup",
+		"pluto_machine_federated_jtis",
+	} {
+		if got := count("SELECT count(*) FROM " + table); got != 0 {
+			t.Fatalf("%s leaked %d rows without a setting", table, got)
+		}
+	}
+
+	tx, err := f.runtime.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() {
+		_ = tx.Rollback(t.Context())
+	}()
+
+	lookup := func(issuer string) int {
+		t.Helper()
+
+		if _, err := tx.Exec(
+			t.Context(),
+			"SELECT set_config('app.machine_trust_issuer', $1, true)",
+			issuer,
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		var rows int
+
+		if err := tx.QueryRow(
+			t.Context(),
+			"SELECT count(*) FROM pluto_machine_trust_lookup",
+		).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+
+		return rows
+	}
+
+	if got := lookup("https://other-issuer.example.test"); got != 0 {
+		t.Fatalf("lookup of another issuer returned %d rows", got)
+	}
+
+	if got := lookup(f.issuer.url()); got != 1 {
+		t.Fatalf("lookup of the issuer returned %d rows", got)
+	}
+
+	// The lookup admits no write: the base table stays closed outside a
+	// tenant.
+	if _, err := tx.Exec(
+		t.Context(),
+		"DELETE FROM pluto_machine_trust",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := lookup(f.issuer.url()); got != 1 {
+		t.Fatalf("the lookup policy admitted a delete: %d rows", got)
+	}
+}

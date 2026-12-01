@@ -104,7 +104,7 @@ func writeSystemOperation(
 
 			fmt.Fprintf(
 				&ports,
-				"%s: adapters.%sTx, ",
+				"\t\t\t%s: adapters.%sTx,\n",
 				foreignPortField(id),
 				adapterField(Port{ID: id}),
 			)
@@ -114,14 +114,14 @@ func writeSystemOperation(
 
 		fmt.Fprintf(
 			&ports,
-			"%s: adapters.%s, ",
+			"\t\t\t%s: adapters.%s,\n",
 			modelName(id),
 			adapterField(Port{ID: id}),
 		)
 	}
 
 	if transactional {
-		ports.WriteString("TxDB: adapters.DB, ")
+		ports.WriteString("\t\t\tTxDB: adapters.DB,\n")
 	}
 
 	fmt.Fprintf(
@@ -137,7 +137,7 @@ func writeSystemOperation(
 		operation.Group,
 		operation.Action,
 		suffix,
-		ports.String(),
+		candidatePortLiteral(ports.String()),
 	)
 
 	return nil

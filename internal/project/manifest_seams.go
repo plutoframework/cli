@@ -170,6 +170,7 @@ func (o Operation) usesSeams() bool {
 		o.Output != "" || o.Input != "" || len(o.Query) != 0 ||
 		len(o.Path) != 0 || o.Scope != "" || o.Lookup != "" ||
 		o.RateLimit != "" || o.Auth != "" || o.Principal != "" ||
+		o.Trust != "" ||
 		o.Stream != nil || o.Schedule != "" || o.ServiceRole != ""
 }
 
@@ -642,6 +643,12 @@ func (o Operation) validateSeams(
 		return err
 	}
 
+	if o.Trust != "" {
+		if err := o.validateTrustOperation(m, models); err != nil {
+			return err
+		}
+	}
+
 	if o.Scope == ScopeEachTenant {
 		return o.validateEachTenant(ports)
 	}
@@ -650,7 +657,7 @@ func (o Operation) validateSeams(
 		return o.validateSystemSeams(m, ports, models)
 	}
 
-	if o.Principal != "" {
+	if o.Principal != "" && o.Trust == "" {
 		return fmt.Errorf("principal requires scope = \"enroll\"")
 	}
 

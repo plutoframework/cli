@@ -80,6 +80,10 @@ type Principal struct {
 	// two replay windows (the nonce lifetime); the count is shared by every
 	// replica because it reads the nonce table. Default 600.
 	RequestLimit int `toml:"request_limit,omitempty"`
+
+	// Federated optionally lets a workload enroll with an external OIDC
+	// token; see manifest_federated.go.
+	Federated *Federated `toml:"federated,omitempty"`
 }
 
 // Revoked is the state written by generated revocation.
@@ -243,6 +247,10 @@ func validatePrincipals(m Manifest, tables map[string]Table) error {
 		enrolled[operation.Principal] = operation.ID()
 	}
 
+	if err := validateFederatedEnrollment(m, enrolled); err != nil {
+		return err
+	}
+
 	for id := range seen {
 		if enrolled[id] == "" {
 			return fmt.Errorf(
@@ -305,6 +313,10 @@ func (p Principal) validate(m Manifest, tables map[string]Table) error {
 	}
 
 	if err := p.validateTimes(); err != nil {
+		return err
+	}
+
+	if err := p.validateFederated(m, table); err != nil {
 		return err
 	}
 
@@ -564,6 +576,16 @@ func validateMachineSystem(m Manifest) error {
 		return nil
 	}
 
+	for _, principal := range m.Principals {
+		if principal.IsFederated() && m.Capabilities.Tenancy != "multi" {
+			return fmt.Errorf(
+				"principal %s: federated enrollment requires a "+
+					"tenant-scoped principal: multi tenancy",
+				principal.ID,
+			)
+		}
+	}
+
 	if m.Capabilities.Tenancy != "multi" || !m.Capabilities.LocalCredentials {
 		return fmt.Errorf(
 			"machine principals require multi tenancy and local " +
@@ -589,7 +611,7 @@ func (m Manifest) protectedColumns(table Table) []string {
 		}
 	}
 
-	return columns
+	return append(columns, m.federatedColumns(table)...)
 }
 
 // validateMachineResponse limits a machine operation to the shapes its
