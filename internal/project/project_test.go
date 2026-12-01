@@ -395,3 +395,56 @@ func TestRepositoryFileCeiling(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestManifestIsExemptFromLineLimit(t *testing.T) {
+	root := testRoot(t)
+	m := Manifest{
+		SchemaVersion: SchemaVersion,
+		Project: Project{
+			Name:      "demo",
+			Module:    "example.com/demo",
+			EnvPrefix: "DEMO_",
+		},
+		Capabilities: Capabilities{Tenancy: "single"},
+		Database:     Database{Engine: "postgres", Queries: "sqlc"},
+	}
+
+	files, err := InitialFiles(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Apply(root, files, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := filepath.Join(root, "pluto.toml")
+
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data = append(data, []byte(strings.Repeat("# declaration\n", 1500))...)
+	if err := os.WriteFile(manifest, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Contracts(root, m); err != nil {
+		t.Fatalf("pluto.toml is exempt from the line limit: %v", err)
+	}
+
+	long := filepath.Join(root, "long.txt")
+	if err := os.WriteFile(
+		long,
+		[]byte(strings.Repeat("readable\n", 1001)),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Contracts(root, m); err == nil ||
+		!strings.Contains(err.Error(), "1000") {
+		t.Fatalf("every other file keeps the limit: %v", err)
+	}
+}

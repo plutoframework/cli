@@ -223,7 +223,7 @@ func TestAuthEventsManagedOutput(t *testing.T) {
 		"events.signingOut(handler)",
 	)
 	contains(
-		"internal/app/candidate_operations_gen.go",
+		candidateRuntimeFile,
 		"newAuthEvents(",
 		"authEventModels.RecordAuthEventRequest{Event: event}",
 		"registerCandidateCredentials(router, authentication, events)",

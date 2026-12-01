@@ -436,7 +436,7 @@ func TestSystemManagedOutput(t *testing.T) {
 	}
 
 	contains(
-		"internal/app/candidate_operations_gen.go",
+		"internal/app/candidate_operations_orgs_gen.go",
 		"identity.NewAttemptLimiter(",
 		"orgsoperations.NewProvision(",
 		"orgslookup.NewLookupReader(pool)",
