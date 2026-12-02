@@ -110,6 +110,8 @@ func machineApp(t *testing.T) string {
 }
 
 func TestCandidateMachineEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	root := machineApp(t)
 
 	source, err := os.ReadFile("testdata/candidate_machine_runtime.go.tmpl")

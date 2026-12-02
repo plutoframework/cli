@@ -86,6 +86,8 @@ permissions = ["support.create", "support.load"]
 // session through the runtime's fenced manager, which alone issues operation
 // identities. Protected operations must pass architecture checks and vet.
 func TestCandidateLocalCredentialConsumer(t *testing.T) {
+	t.Parallel()
+
 	if os.Getenv("PLUTO_CLI_CANDIDATE_PROFILE") != "1" {
 		t.Skip("explicit local candidate profile disabled")
 	}

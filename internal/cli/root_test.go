@@ -9,12 +9,32 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"text/template"
 	"time"
 
 	"github.com/plutoframework/cli/internal/project"
 )
+
+// lintMu serializes golangci-lint: parallel tests share its cache, and it
+// refuses to run twice at once. Command ceilings are 5m because parallel
+// generated-app tests share the host.
+var lintMu sync.Mutex
+
+// usesLint reports whether a pluto command runs golangci-lint.
+func usesLint(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+
+	switch args[0] {
+	case "fmt", "vet", "check":
+		return true
+	}
+
+	return false
+}
 
 func temporary(t *testing.T) string {
 	t.Helper()
@@ -43,7 +63,12 @@ func invoke(t *testing.T, dir string, args ...string) (string, error) {
 	)
 	command.SetArgs(args)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	if usesLint(args) {
+		lintMu.Lock()
+		defer lintMu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	err := command.ExecuteContext(ctx)
@@ -65,7 +90,12 @@ func mustInvoke(t *testing.T, dir string, args ...string) string {
 func external(t *testing.T, dir, name string, args ...string) string {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	if name == "golangci-lint" {
+		lintMu.Lock()
+		defer lintMu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	command := exec.CommandContext(ctx, name, args...)
@@ -189,6 +219,8 @@ func TestHelpVersionAndExit(t *testing.T) {
 }
 
 func TestGeneratedApplications(t *testing.T) {
+	t.Parallel()
+
 	for _, multi := range []bool{false, true} {
 		name := "single"
 		if multi {
@@ -196,6 +228,8 @@ func TestGeneratedApplications(t *testing.T) {
 		}
 
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			root := temporary(t)
 
 			args := []string{

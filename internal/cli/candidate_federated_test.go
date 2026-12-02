@@ -119,6 +119,8 @@ func federatedApp(t *testing.T) string {
 }
 
 func TestCandidateFederatedEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	root := federatedApp(t)
 
 	for target, fixture := range map[string]string{
