@@ -12,6 +12,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // LockPath is the managed lock: for each CLI-owned file, the digest of the
@@ -21,9 +22,19 @@ import (
 // wrote is known to be pristine, whatever CLI version wrote it.
 const LockPath = ".pluto/managed.lock"
 
-// CLIVersion is stamped into the lock header. It is informational only;
-// decisions use digests.
-var CLIVersion string
+// cliVersion is stamped into the lock header. It is informational only;
+// decisions use digests. It is atomic because the CLI sets it on every
+// invocation, and tests invoke the CLI from parallel goroutines.
+var cliVersion atomic.Value
+
+// SetCLIVersion records the CLI version stamped into lock headers.
+func SetCLIVersion(version string) { cliVersion.Store(version) }
+
+// CLIVersion returns the version stamped into lock headers.
+func CLIVersion() string {
+	version, _ := cliVersion.Load().(string)
+	return version
+}
 
 // Lock maps a managed path to the digest of the last CLI-written content.
 type Lock map[string]string
@@ -91,8 +102,8 @@ func (l Lock) Render() []byte {
 		"managed file only while\n")
 	out.WriteString("# it still matches its digest; commit this file.\n")
 
-	if CLIVersion != "" {
-		out.WriteString("# pluto " + CLIVersion + "\n")
+	if version := CLIVersion(); version != "" {
+		out.WriteString("# pluto " + version + "\n")
 	}
 
 	names := make([]string, 0, len(l))
