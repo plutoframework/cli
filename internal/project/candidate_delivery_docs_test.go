@@ -65,9 +65,10 @@ func TestDeliveryDocumentationCoversTheSeam(t *testing.T) {
 	for _, term := range append(
 		append([]string{}, deliveryDocTerms...),
 		"Sender role boundary",
-		"Plaintext at rest",
-		"plutoframework/cli#43",
-		"deferred",
+		"Sealed at rest",
+		"secrets",
+		"SEAL_KEY",
+		"ErrDeliverySeal",
 	) {
 		if !strings.Contains(
 			strings.ToLower(section),
@@ -97,7 +98,9 @@ func TestDeliveryAgentGuideDescribesTheSeam(t *testing.T) {
 		"plaintext",
 		"prune",
 		"scopetest.Queued",
-		"sealing secret",
+		"secrets",
+		"SEAL_KEY",
+		"seals them",
 	} {
 		if !strings.Contains(guide, term) {
 			t.Errorf("AGENTS.md lacks %q", term)

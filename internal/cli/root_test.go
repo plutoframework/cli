@@ -17,6 +17,25 @@ import (
 	"github.com/plutoframework/cli/internal/project"
 )
 
+// lintMu serializes golangci-lint: parallel tests share its cache, and it
+// refuses to run twice at once. Command ceilings are 5m because parallel
+// generated-app tests share the host.
+var lintMu sync.Mutex
+
+// usesLint reports whether a pluto command runs golangci-lint.
+func usesLint(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+
+	switch args[0] {
+	case "fmt", "vet", "check":
+		return true
+	}
+
+	return false
+}
+
 func temporary(t *testing.T) string {
 	t.Helper()
 
@@ -28,15 +47,10 @@ func temporary(t *testing.T) string {
 	return path
 }
 
-// lintMu serializes golangci-lint, run directly or through pluto fmt and vet.
-// It refuses to start while another instance holds its lock, and the generated
-// application tests that run it are parallel.
-var lintMu sync.Mutex
-
 func invoke(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
 
-	if len(args) > 0 && (args[0] == "fmt" || args[0] == "vet") {
+	if usesLint(args) {
 		lintMu.Lock()
 		defer lintMu.Unlock()
 	}

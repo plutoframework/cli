@@ -160,6 +160,8 @@ func scimApp(t *testing.T, pinned bool) string {
 
 // TestCandidateSCIMEndToEnd runs against explicit local library sources.
 func TestCandidateSCIMEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	runSCIM(t, scimApp(t, false))
 }
 

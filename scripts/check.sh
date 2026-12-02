@@ -63,4 +63,30 @@ if ! grep -q '^--- PASS: TestCandidateSCIMPinned ' "$lane"; then
   exit 1
 fi
 grep '^--- PASS: TestCandidateSCIMPinned ' "$lane"
+
+# Candidate delivery sealing lane: the generated-application tests behind the
+# at-rest sealing and decrypted-sender criteria skip when candidate modules
+# are missing from the module cache. In the candidate profile they fail
+# instead, and this lane runs them verbosely and requires each to pass.
+if [ "${PLUTO_CLI_CANDIDATE_PROFILE:-}" = "1" ]; then
+  seal="$(mktemp)"
+  trap 'rm -f "$lane" "$seal"; [ -z "$sqlc_bin" ] || rm -rf "$sqlc_bin"' EXIT
+  # shellcheck disable=SC2086
+  if ! $runner go test -timeout "$timeout" -count=1 -v -run \
+    '^(TestDeliverySecretsAreSealedAtRest|TestDeliveryWorkerPassesTheDecryptedMessage)$' \
+    ./internal/project >"$seal" 2>&1; then
+    cat "$seal"
+    echo "candidate delivery sealing lane failed" >&2
+    exit 1
+  fi
+  for name in TestDeliverySecretsAreSealedAtRest \
+    TestDeliveryWorkerPassesTheDecryptedMessage; do
+    if ! grep -q "^--- PASS: $name " "$seal"; then
+      cat "$seal"
+      echo "candidate delivery sealing lane: $name did not pass" >&2
+      exit 1
+    fi
+    grep "^--- PASS: $name " "$seal"
+  done
+fi
 go build ./cmd/pluto

@@ -1,0 +1,130 @@
+// Package deliveryseal seals the secret fields of queued delivery messages at
+// rest. It is generated, standard-library only and app-local. The generated
+// scope enqueue seals a secret field before the job row is inserted and the
+// generated worker handler opens it just before the authored sender runs; no
+// other code calls it.
+//
+// A value is sealed with AES-256-GCM under a random nonce. The delivery kind
+// and the field name are authenticated, so a sealed value cannot be replayed
+// into another delivery or field. The key comes from the environment, read by
+// generated wiring only. Nothing here logs or formats a key or a value, and
+// no error carries one.
+package deliveryseal
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// KeySize is the size of a sealing key in bytes.
+const KeySize = 32
+
+// prefix marks a sealed value and its format version.
+const prefix = "pluto-seal:v1:"
+
+// ErrKey rejects a key that is not a base64 encoded 32-byte value. It never
+// carries the key.
+var ErrKey = errors.New(
+	"deliveryseal: the key must be 32 random bytes, base64 encoded",
+)
+
+// ErrSeal reports that a value could not be sealed.
+var ErrSeal = errors.New("deliveryseal: the value could not be sealed")
+
+// ErrOpen reports that a value is not sealed under this key, kind and field:
+// it is plaintext, damaged, forged or sealed for another delivery.
+var ErrOpen = errors.New("deliveryseal: the value could not be opened")
+
+// Key is a sealing key. It prints as redacted under every formatting verb.
+type Key struct {
+	bytes [KeySize]byte
+	set   bool
+}
+
+// ParseKey decodes a base64 encoded 32-byte key, for example the output of
+// `openssl rand -base64 32`.
+func ParseKey(text string) (Key, error) {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
+	if err != nil || len(decoded) != KeySize {
+		return Key{}, ErrKey
+	}
+
+	var key Key
+
+	copy(key.bytes[:], decoded)
+	key.set = true
+
+	return key, nil
+}
+
+// Format redacts the key under every formatting verb.
+func (Key) Format(state fmt.State, _ rune) {
+	_, _ = state.Write([]byte("[redacted]"))
+}
+
+func (k Key) aead() (cipher.AEAD, error) {
+	if !k.set {
+		return nil, ErrKey
+	}
+
+	block, err := aes.NewCipher(k.bytes[:])
+	if err != nil {
+		return nil, ErrKey
+	}
+
+	return cipher.NewGCM(block)
+}
+
+func additional(kind, field string) []byte {
+	return []byte(kind + "\x00" + field)
+}
+
+// Seal returns the sealed form of value for one field of one delivery kind.
+func Seal(key Key, kind, field, value string) (string, error) {
+	aead, err := key.aead()
+	if err != nil {
+		return "", ErrSeal
+	}
+
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", ErrSeal
+	}
+
+	sealed := aead.Seal(nonce, nonce, []byte(value), additional(kind, field))
+
+	return prefix + base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+// Open returns the plain value of a sealed field. Plaintext, a damaged value
+// and a value sealed for another kind, field or key all fail with ErrOpen.
+func Open(key Key, kind, field, sealed string) (string, error) {
+	encoded, ok := strings.CutPrefix(sealed, prefix)
+	if !ok {
+		return "", ErrOpen
+	}
+
+	aead, err := key.aead()
+	if err != nil {
+		return "", ErrOpen
+	}
+
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(data) < aead.NonceSize()+aead.Overhead() {
+		return "", ErrOpen
+	}
+
+	nonce, ciphertext := data[:aead.NonceSize()], data[aead.NonceSize():]
+
+	value, err := aead.Open(nil, nonce, ciphertext, additional(kind, field))
+	if err != nil {
+		return "", ErrOpen
+	}
+
+	return string(value), nil
+}

@@ -12,6 +12,10 @@ const (
 	deliverySendersDir  = "internal/senders/"
 	deliveryHandlerDir  = "internal/delivery/"
 	deliveryWiringFile  = "internal/app/candidate_delivery_gen.go"
+
+	// deliverySealFile is the shared sealing package of every delivery with
+	// secret fields. It is generated only when one is declared.
+	deliverySealFile = "internal/deliveryseal/seal_gen.go"
 )
 
 func deliveryMessageFile(name string) string {
@@ -66,7 +70,8 @@ func candidateDeliveryManaged(m Manifest) (map[string][]byte, error) {
 	data.Deliveries = views
 
 	for _, view := range views {
-		data.DeliveryEnv = data.DeliveryEnv || len(view.Settings) > 0
+		data.DeliveryEnv = data.DeliveryEnv || len(view.Settings) > 0 ||
+			len(view.Secrets) > 0
 	}
 
 	source, err := render("candidate_delivery_wiring.go", data)
@@ -75,6 +80,15 @@ func candidateDeliveryManaged(m Manifest) (map[string][]byte, error) {
 	}
 
 	files[deliveryWiringFile] = source
+
+	if m.HasDeliverySecrets() {
+		source, err := render("candidate_delivery_seal.go", data)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", deliverySealFile, err)
+		}
+
+		files[deliverySealFile] = source
+	}
 
 	return files, nil
 }

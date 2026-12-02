@@ -582,6 +582,10 @@ func architectureRole(path string) string {
 			"contract",
 		},
 		{
+			"internal/deliveryseal",
+			"contract",
+		},
+		{
 			"internal/senders",
 			"infrastructure",
 		},

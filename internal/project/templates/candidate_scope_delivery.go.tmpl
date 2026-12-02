@@ -3,9 +3,17 @@ package scope
 import (
 	"context"
 	"errors"
+{{- if .Manifest.HasDeliverySecrets}}
+	"os"
+{{- end}}
 	"time"
 
 	jobs "github.com/plutoframework/pluto-jobs"
+{{- if .Manifest.HasDeliverySecrets}}
+
+	"{{.Module}}/internal/config"
+	"{{.Module}}/internal/deliveryseal"
+{{- end}}
 {{- range .Manifest.DeliveryViews}}
 	{{.Name}}messages "{{$.Module}}/internal/messages/{{.Name}}"
 {{- end}}
@@ -19,6 +27,15 @@ var ErrDeliveryMessage = errors.New("scope: delivery message is invalid")
 // database error is dropped on purpose: its detail can echo the message.
 var ErrDeliveryEnqueue = errors.New("scope: delivery could not be queued")
 
+{{- if .Manifest.HasDeliverySecrets}}
+
+// ErrDeliverySeal reports that the secret fields of a delivery could not be
+// sealed: its sealing key is missing or invalid, or sealing failed. The write
+// fails and rolls back; a secret is never stored in plaintext. The error names
+// the environment variable, never a key or a field value.
+var ErrDeliverySeal = errors.New("scope: delivery secrets could not be sealed")
+{{- end}}
+
 // deliveryAttempts maps every declared delivery kind to its declared, finite
 // send budget. Authored code can neither add a delivery nor choose a budget.
 var deliveryAttempts = map[string]int{
@@ -26,19 +43,66 @@ var deliveryAttempts = map[string]int{
 	{{q .Kind}}: {{.MaxAttempts}},
 {{- end}}
 }
-{{range .Manifest.DeliveryViews}}
+{{range .Manifest.DeliveryViews}}{{$kind := .Kind}}
 // Notify{{.GoName}} queues one {{.Name}} message in this transaction, so the
 // delivery exists if and only if the business change commits; a rolled-back
 // transaction leaves no job. The delivery's tenant is this transaction's
 // verified tenant, never an argument, and its attempt budget is the declared
 // one. Delivery is at least once with the same idempotency key on every
-// attempt, never exactly once. The message is stored in plaintext until the
-// job is pruned: do not put secrets in it. Nothing here logs the message.
+// attempt, never exactly once.
+{{- if .Secrets}}
+//
+// The secret fields of the message are sealed with the key in
+// <PREFIX>{{.SealEnv}} before the job row is inserted, so the stored payload
+// never holds them in plaintext. A missing or invalid key fails the write with
+// ErrDeliverySeal. The caller's message is not modified.
+{{- else}}
+//
+// The message is stored in plaintext until the job is pruned: declare any
+// password, code or token field in secrets so it is sealed.
+{{- end}}
+// Nothing here logs the message, sealed or plain.
 func (t Tx) Notify{{.GoName}}(
 	ctx context.Context,
 	message {{.Name}}messages.Message,
 ) error {
+{{- if .Secrets}}
+	key, err := deliverySealKey({{q .SealEnv}})
+	if err != nil {
+		return err
+	}
+{{range .Secrets}}
+	message.{{.GoName}}, err = deliveryseal.Seal(
+		key,
+		{{q $kind}},
+		{{q .Name}},
+		message.{{.GoName}},
+	)
+	if err != nil {
+		return ErrDeliverySeal
+	}
+{{end}}
+{{- end}}
 	return t.notify(ctx, {{q .Kind}}, message)
+}
+{{end}}
+{{- if .Manifest.HasDeliverySecrets}}
+// deliverySealKey reads the sealing key of one delivery from the environment.
+// It is read here, in generated code, never in an authored package.
+func deliverySealKey(variable string) (deliveryseal.Key, error) {
+	text, _ := os.LookupEnv(config.Prefix + variable)
+
+	key, err := deliveryseal.ParseKey(text)
+	if err != nil {
+		return deliveryseal.Key{}, errors.Join(
+			ErrDeliverySeal,
+			errors.New(
+				config.Prefix+variable+" must be a base64 encoded 32-byte key",
+			),
+		)
+	}
+
+	return key, nil
 }
 {{end}}
 func (t Tx) notify(ctx context.Context, kind string, message any) error {
