@@ -1,0 +1,916 @@
+package app_test
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"example.test/tenantapp/internal/app"
+	"example.test/tenantapp/internal/auth/credentials"
+	"example.test/tenantapp/internal/config"
+	"example.test/tenantapp/internal/storage/identity"
+
+	"github.com/go-jose/go-jose/v4"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/plutoframework/pluto-auth/httpauth"
+	"github.com/plutoframework/pluto-auth/methods/oidc"
+	"github.com/plutoframework/pluto-auth/methods/password"
+	authpostgres "github.com/plutoframework/pluto-auth/stores/postgres"
+	"github.com/plutoframework/pluto-core/cache"
+	jobs "github.com/plutoframework/pluto-jobs"
+)
+
+const (
+	tenantAcmeHost   = "acme.sso.test"
+	tenantGlobexHost = "globex.sso.test"
+	tenantPassphrase = "synthetic long passphrase"
+)
+
+// tenantProvider is a fake TLS OpenID Connect provider with one signing key.
+// It validates nothing about the browser: the host application's gate does.
+type tenantProvider struct {
+	server   *httptest.Server
+	signer   jose.Signer
+	key      *rsa.PrivateKey
+	clientID string
+	email    string
+
+	mutex     sync.Mutex
+	nonce     string
+	exchanges int
+}
+
+func newTenantProvider(
+	t *testing.T,
+	clientID, email string,
+) *tenantProvider {
+	t.Helper()
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.RS256, Key: key}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	provider := &tenantProvider{
+		signer: signer, key: key, clientID: clientID, email: email,
+	}
+	provider.server = httptest.NewTLSServer(http.HandlerFunc(provider.serve))
+	t.Cleanup(provider.server.Close)
+
+	return provider
+}
+
+func (p *tenantProvider) calls() int {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	return p.exchanges
+}
+
+func (p *tenantProvider) setNonce(nonce string) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	p.nonce = nonce
+}
+
+func (p *tenantProvider) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+
+	issuer := p.server.URL
+
+	switch r.URL.Path {
+	case "/.well-known/openid-configuration":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 issuer,
+			"authorization_endpoint": issuer + "/authorize",
+			"token_endpoint":         issuer + "/token",
+			"jwks_uri":               issuer + "/keys",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	case "/keys":
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{
+			Keys: []jose.JSONWebKey{{
+				Key: &p.key.PublicKey, Algorithm: "RS256", Use: "sig",
+			}},
+		})
+	case "/token":
+		p.mutex.Lock()
+		defer p.mutex.Unlock()
+
+		p.exchanges++
+		now := time.Now()
+		payload, _ := json.Marshal(map[string]any{
+			"iss": issuer, "sub": "user-" + p.clientID, "aud": p.clientID,
+			"exp": now.Add(time.Minute).Unix(), "iat": now.Unix(),
+			"nonce": p.nonce, "email": p.email, "email_verified": true,
+		})
+		signed, _ := p.signer.Sign(payload)
+		raw, _ := signed.CompactSerialize()
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "private", "token_type": "Bearer", "id_token": raw,
+		})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+type tenantAdminEvents struct {
+	mutex  sync.Mutex
+	events []oidc.Event
+}
+
+func (s *tenantAdminEvents) Record(_ context.Context, event oidc.Event) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.events = append(s.events, event)
+}
+
+func (s *tenantAdminEvents) all() []oidc.Event {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	return append([]oidc.Event(nil), s.events...)
+}
+
+type tenantPasswordEvents struct {
+	mutex  sync.Mutex
+	events []password.Event
+}
+
+func (s *tenantPasswordEvents) Record(_ context.Context, event password.Event) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.events = append(s.events, event)
+}
+
+func (s *tenantPasswordEvents) all() []password.Event {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	return append([]password.Event(nil), s.events...)
+}
+
+// tenantDirectory is the application's own membership state: the tenant keys
+// of an account. Auth never learns membership from a client.
+type tenantDirectory struct {
+	mutex   sync.Mutex
+	tenants map[string][]string
+	exempt  map[string]bool
+}
+
+func (d *tenantDirectory) SubjectTenants(
+	_ context.Context,
+	subject string,
+) ([]string, error) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
+	return append([]string(nil), d.tenants[subject]...), nil
+}
+
+func (d *tenantDirectory) isExempt(
+	_ context.Context,
+	subject, _ string,
+) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
+	return d.exempt[subject]
+}
+
+func (d *tenantDirectory) join(subject, tenant string, exempt bool) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
+	d.tenants[subject] = append(d.tenants[subject], tenant)
+	d.exempt[subject] = exempt
+}
+
+type tenantFixture struct {
+	pool      *pgxpool.Pool
+	runtime   *app.CandidateRuntime
+	sender    *candidateLocalSender
+	directory *tenantDirectory
+	admin     *tenantAdminEvents
+	passwords *tenantPasswordEvents
+	acme      *tenantProvider
+}
+
+// candidateLocalSender records deliveries for this test only; there is no
+// network delivery.
+type candidateLocalSender struct {
+	mutex sync.Mutex
+	items []password.Notification
+}
+
+func (s *candidateLocalSender) Send(
+	ctx context.Context,
+	notification password.Notification,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.items = append(s.items, notification)
+
+	return nil
+}
+
+func (s *candidateLocalSender) token(
+	t *testing.T,
+	purpose password.Purpose,
+) string {
+	t.Helper()
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	for index := len(s.items) - 1; index >= 0; index-- {
+		if s.items[index].Purpose == purpose {
+			return s.items[index].Token
+		}
+	}
+
+	t.Fatal("missing delivery")
+
+	return ""
+}
+
+func tenantSetup(t *testing.T) *tenantFixture {
+	t.Helper()
+
+	databaseURL := os.Getenv("PLUTO_CLI_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Fatal("tenant OIDC fixture needs PLUTO_CLI_TEST_DATABASE_URL")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	admin, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(admin.Close)
+
+	schema := "tenant_oidc_" + jobs.NewID()
+	identifier := pgx.Identifier{schema}.Sanitize()
+
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+identifier); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(
+			context.Background(), 5*time.Second)
+		defer cancel()
+
+		if _, err := admin.Exec(
+			cleanup, "DROP SCHEMA "+identifier+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
+
+	settings, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	settings.ConnConfig.RuntimeParams["search_path"] = schema
+
+	pool, err := pgxpool.NewWithConfig(ctx, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(pool.Close)
+
+	migrations, err := filepath.Glob(
+		filepath.Join("..", "..", "db", "migrations", "*.sql"))
+	if err != nil || len(migrations) == 0 {
+		t.Fatal("missing generated migrations", err)
+	}
+
+	sort.Strings(migrations)
+
+	applied := map[string]bool{}
+
+	for _, path := range migrations {
+		migration, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := pool.Exec(ctx, string(migration)); err != nil {
+			t.Fatal(path, err)
+		}
+
+		applied[filepath.Base(path)[4:]] = true
+	}
+
+	// The proposed migrations are part of what the CLI generated.
+	for _, name := range []string{"oidc_providers.sql", "tenant_policies.sql"} {
+		if !applied[name] {
+			t.Fatalf("the CLI did not propose %s", name)
+		}
+	}
+
+	key := func() string {
+		raw := make([]byte, 32)
+		if _, err := rand.Read(raw); err != nil {
+			t.Fatal(err)
+		}
+
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+
+	origins := "https://" + tenantAcmeHost + ",https://" + tenantGlobexHost
+	values := map[string]string{
+		"DATABASE_URL":                 databaseURL,
+		"AUTH_TRUSTED_ORIGINS":         origins,
+		"TENANT_OIDC_TRANSACTION_KEY":  key(),
+		"TENANT_OIDC_SECRET_KEY":       key(),
+		"TENANT_OIDC_ALLOW_ENROLLMENT": "true",
+	}
+
+	cfg, err := config.LoadFrom(func(name string) (string, bool) {
+		value, ok := values[strings.TrimPrefix(name, config.Prefix)]
+
+		return value, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	limiter, err := identity.NewAttemptLimiter(pool, 400, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// One request at a time, with no queue and a timeout. Production must
+	// additionally bound trusted client identity.
+	var active sync.Mutex
+
+	ingress := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !active.TryLock() {
+				w.WriteHeader(429)
+
+				return
+			}
+
+			defer active.Unlock()
+
+			bounded, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			defer cancel()
+
+			next.ServeHTTP(w, r.WithContext(bounded))
+		})
+	}
+
+	f := &tenantFixture{
+		pool:   pool,
+		sender: &candidateLocalSender{},
+		directory: &tenantDirectory{
+			tenants: map[string][]string{},
+			exempt:  map[string]bool{},
+		},
+		admin:     &tenantAdminEvents{},
+		passwords: &tenantPasswordEvents{},
+		acme:      newTenantProvider(t, "client-acme", "ann@acme.example"),
+	}
+
+	hosts := map[string]string{
+		tenantAcmeHost: "acme", tenantGlobexHost: "globex",
+	}
+
+	client := f.acme.server.Client()
+	client.Timeout = 5 * time.Second
+
+	tenant := credentials.TenantOIDC{
+		TenantKey: func(r *http.Request) (string, error) {
+			if key, ok := hosts[r.Host]; ok {
+				return key, nil
+			}
+
+			return "", oidc.ErrTenantUnavailable
+		},
+		RedirectURL: func(key string) string {
+			return "https://" + key + ".sso.test/auth/sso/callback"
+		},
+		TenantID: func(_ context.Context, key string) (string, error) {
+			return key, nil
+		},
+		Membership:     f.directory,
+		Exempt:         f.directory.isExempt,
+		PasswordEvents: f.passwords,
+		AdminEvents:    f.admin,
+		HTTPClient:     client,
+	}
+	integrations := credentials.Integrations{
+		Sender:     f.sender,
+		Limiter:    limiter,
+		Ingress:    ingress,
+		TenantOIDC: tenant,
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Startup fails closed until every authored requirement is present.
+	for name, mutate := range map[string]func(*credentials.TenantOIDC){
+		"membership": func(v *credentials.TenantOIDC) {
+			v.Membership = nil
+		},
+		"password sink": func(v *credentials.TenantOIDC) {
+			v.PasswordEvents = nil
+		},
+		"admin sink": func(v *credentials.TenantOIDC) {
+			v.AdminEvents = nil
+		},
+		"tenant resolver": func(v *credentials.TenantOIDC) {
+			v.TenantKey = nil
+		},
+		"redirect URL": func(v *credentials.TenantOIDC) {
+			v.RedirectURL = nil
+		},
+		"tenant mapping": func(v *credentials.TenantOIDC) {
+			v.TenantID = nil
+		},
+	} {
+		incomplete := integrations
+		mutate(&incomplete.TenantOIDC)
+
+		if _, err := app.NewCandidateRuntime(
+			ctx, cfg, pool, logger, cache.Disabled{}, "test",
+			map[string]string{}, incomplete,
+		); err == nil {
+			t.Fatalf("runtime started without the authored %s", name)
+		}
+	}
+
+	runtime, err := app.NewCandidateRuntime(
+		ctx, cfg, pool, logger, cache.Disabled{}, "test",
+		map[string]string{}, integrations,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.runtime = runtime
+
+	return f
+}
+
+func (f *tenantFixture) do(
+	t *testing.T,
+	method, host, path, cookie, body string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+
+	request := httptest.NewRequest(
+		method, "https://"+host+path, strings.NewReader(body))
+	request.Header.Set("Origin", "https://"+host)
+
+	if body != "" {
+		request.Header.Set("Content-Type", "application/json")
+	}
+
+	if cookie != "" {
+		request.AddCookie(
+			&http.Cookie{Name: httpauth.CookieName, Value: cookie})
+	}
+
+	response := httptest.NewRecorder()
+	f.runtime.Handler().ServeHTTP(response, request)
+
+	return response
+}
+
+func (f *tenantFixture) expect(
+	t *testing.T,
+	response *httptest.ResponseRecorder,
+	want int,
+) {
+	t.Helper()
+
+	if response.Code != want {
+		t.Fatalf("status=%d want=%d body=%s",
+			response.Code, want, response.Body.String())
+	}
+}
+
+func sessionCookie(response *httptest.ResponseRecorder) string {
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == httpauth.CookieName && cookie.Value != "" {
+			return cookie.Value
+		}
+	}
+
+	return ""
+}
+
+// account enrolls and verifies a password account and returns its id.
+func (f *tenantFixture) account(t *testing.T, email string) string {
+	t.Helper()
+
+	input, _ := json.Marshal(map[string]string{
+		"email": email, "password": tenantPassphrase,
+	})
+
+	f.expect(t, f.do(t, "POST", tenantAcmeHost, "/auth/enroll", "",
+		string(input)), 202)
+	f.expect(t, f.do(t, "POST", tenantAcmeHost, "/auth/verification", "",
+		`{"email":"`+email+`"}`), 202)
+
+	verification, _ := json.Marshal(map[string]string{
+		"token": f.sender.token(t, password.VerifyEmail),
+	})
+	f.expect(t, f.do(t, "POST", tenantAcmeHost, "/auth/verify", "",
+		string(verification)), 200)
+
+	store, err := authpostgres.NewLocal(f.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	account, err := store.LookupAccount(t.Context(), email)
+	if err != nil || account.ID == "" {
+		t.Fatal("missing enrolled account", err)
+	}
+
+	return account.ID
+}
+
+func (f *tenantFixture) signin(
+	t *testing.T,
+	email string,
+	want int,
+) string {
+	t.Helper()
+
+	input, _ := json.Marshal(map[string]string{
+		"email": email, "password": tenantPassphrase,
+	})
+	response := f.do(t, "POST", tenantAcmeHost, "/auth/signin", "",
+		string(input))
+	f.expect(t, response, want)
+
+	cookie := sessionCookie(response)
+	if (want == 200) != (cookie != "") {
+		t.Fatalf("session cookie presence does not match status %d", want)
+	}
+
+	return cookie
+}
+
+func (f *tenantFixture) role(t *testing.T, subject, tenant, role string) {
+	t.Helper()
+
+	if _, err := f.pool.Exec(
+		t.Context(),
+		"INSERT INTO \"pluto_resource_memberships\" (\"tenant_id\","+
+			"\"actor_id\",\"roles\") VALUES ($1,$2,ARRAY[$3])",
+		tenant, subject, role,
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *tenantFixture) createProvider(
+	t *testing.T,
+	cookie string,
+	want int,
+) {
+	t.Helper()
+
+	body, _ := json.Marshal(map[string]any{
+		"issuer":          f.acme.server.URL,
+		"client_id":       f.acme.clientID,
+		"client_secret":   "synthetic-client-secret-value",
+		"allowed_domains": []string{"acme.example"},
+	})
+	response := f.do(t, "POST", tenantAcmeHost, "/sso/provider", cookie,
+		string(body))
+	f.expect(t, response, want)
+
+	if strings.Contains(response.Body.String(), "synthetic-client-secret") {
+		t.Fatal("the client secret was returned")
+	}
+}
+
+// ssoSignIn drives begin and callback through the real handler against the
+// fake TLS provider and returns the callback response.
+func (f *tenantFixture) ssoSignIn(
+	t *testing.T,
+	beginHost, callbackHost string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+
+	begin := f.do(t, "POST", beginHost, "/auth/sso/begin", "", "")
+	if begin.Code != http.StatusSeeOther {
+		return begin
+	}
+
+	location := begin.Header().Get("Location")
+	if !strings.HasPrefix(location, f.acme.server.URL) {
+		t.Fatalf("begin redirected to %s", location)
+	}
+
+	parsed, err := url.Parse(location)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.acme.setNonce(parsed.Query().Get("nonce"))
+
+	request := httptest.NewRequest(
+		"GET",
+		"https://"+callbackHost+"/auth/sso/callback?state="+
+			url.QueryEscape(parsed.Query().Get("state"))+"&code=synthetic",
+		nil,
+	)
+
+	for _, cookie := range begin.Result().Cookies() {
+		request.AddCookie(cookie)
+	}
+
+	response := httptest.NewRecorder()
+	f.runtime.Handler().ServeHTTP(response, request)
+
+	return response
+}
+
+// Per-tenant sign-in runs against the tenant's own provider; the tenant comes
+// from the authored host resolver and never from the request, a non-admin
+// cannot change providers, and every administration emits an oidc.Event whose
+// actor is the authenticated subject.
+func TestCandidateTenantOIDCSignIn(t *testing.T) {
+	f := tenantSetup(t)
+
+	adminID := f.account(t, "admin@acme.example")
+	f.role(t, adminID, "acme", "sso_admin")
+	adminSession := f.signin(t, "admin@acme.example", 200)
+
+	outsiderID := f.account(t, "outsider@acme.example")
+	f.role(t, outsiderID, "acme", "nobody")
+	outsider := f.signin(t, "outsider@acme.example", 200)
+
+	// No provider yet: sign-in fails closed, generically.
+	f.expect(t, f.do(t, "POST", tenantAcmeHost, "/auth/sso/begin", "", ""), 401)
+
+	// Administration is RBAC-gated and always acts as the session subject.
+	f.expect(t, f.do(t, "POST", tenantAcmeHost, "/sso/provider", "",
+		`{}`), 401)
+
+	denied := f.do(t, "POST", tenantAcmeHost, "/sso/provider", outsider, `{}`)
+	if denied.Code != 401 && denied.Code != 403 {
+		t.Fatalf("non-admin changed a provider: %d", denied.Code)
+	}
+
+	if len(f.admin.all()) != 0 {
+		t.Fatal("a refused administration recorded an event")
+	}
+
+	// A tenant the administrator does not belong to is not reachable by
+	// choosing another host.
+	foreign := f.do(t, "POST", tenantGlobexHost, "/sso/provider",
+		adminSession, `{}`)
+	if foreign.Code != 401 && foreign.Code != 403 {
+		t.Fatalf("administrator reached another tenant: %d", foreign.Code)
+	}
+
+	f.createProvider(t, adminSession, 201)
+
+	// One provider per tenant.
+	f.createProvider(t, adminSession, 409)
+
+	f.expect(t, f.do(t, "GET", tenantAcmeHost, "/sso/provider",
+		adminSession, ""), 200)
+
+	events := f.admin.all()
+	if len(events) != 1 || events[0].Type != oidc.EventProviderCreated ||
+		events[0].Actor != adminID || events[0].Tenant != "acme" {
+		t.Fatalf("unexpected administration events: %+v", events)
+	}
+
+	// Sign in through the acme provider.
+	response := f.ssoSignIn(t, tenantAcmeHost, tenantAcmeHost)
+	f.expect(t, response, http.StatusSeeOther)
+
+	if response.Header().Get("Location") != "/" {
+		t.Fatalf("callback redirected to %q", response.Header().Get("Location"))
+	}
+
+	session := sessionCookie(response)
+	if session == "" || f.acme.calls() != 1 {
+		t.Fatalf("no session or exchange: %q %d", session, f.acme.calls())
+	}
+
+	f.expect(t, f.do(t, "GET", tenantAcmeHost, "/auth/session", session, ""),
+		200)
+
+	// A ceremony begun for one tenant never completes under another, and an
+	// unknown host resolves no tenant at all.
+	cross := f.ssoSignIn(t, tenantAcmeHost, tenantGlobexHost)
+	if cross.Code == http.StatusSeeOther &&
+		cross.Header().Get("Location") == "/" || sessionCookie(cross) != "" {
+		t.Fatalf("cross-tenant callback issued a session: %d", cross.Code)
+	}
+
+	if f.acme.calls() != 1 {
+		t.Fatal("a cross-tenant callback reached the provider")
+	}
+
+	unknown := f.do(t, "POST", "unknown.sso.test", "/auth/sso/begin", "", "")
+	if unknown.Code == http.StatusSeeOther {
+		t.Fatal("an unknown host began a sign-in")
+	}
+
+	// Rotate, disable and enable are administration events too; disabling
+	// blocks new sign-ins.
+	f.expect(t, f.do(t, "POST", tenantAcmeHost, "/sso/provider/rotate-secret",
+		adminSession, `{"client_secret":"another-synthetic-secret"}`), 200)
+	f.expect(t, f.do(t, "POST", tenantAcmeHost, "/sso/provider/disable",
+		adminSession, ""), 200)
+
+	blocked := f.ssoSignIn(t, tenantAcmeHost, tenantAcmeHost)
+	if blocked.Code == http.StatusSeeOther {
+		t.Fatal("a disabled provider began a sign-in")
+	}
+
+	f.expect(t, f.do(t, "POST", tenantAcmeHost, "/sso/provider/enable",
+		adminSession, ""), 200)
+
+	for _, event := range f.admin.all() {
+		if event.Actor != adminID || event.Tenant != "acme" {
+			t.Fatalf("event not attributed to the actor: %+v", event)
+		}
+	}
+
+	if len(f.admin.all()) != 4 {
+		t.Fatalf("expected four events, got %+v", f.admin.all())
+	}
+}
+
+// Members of an SSO-required tenant lose password sign-in unless exempt; the
+// exempt break-glass subject keeps it and the exemption is audited; clearing
+// the policy restores everyone.
+func TestCandidateTenantSSORequiredGate(t *testing.T) {
+	f := tenantSetup(t)
+
+	adminID := f.account(t, "admin@acme.example")
+	f.role(t, adminID, "acme", "sso_admin")
+	adminSession := f.signin(t, "admin@acme.example", 200)
+
+	memberID := f.account(t, "member@acme.example")
+	f.directory.join(memberID, "acme", false)
+
+	breakGlassID := f.account(t, "breakglass@acme.example")
+	f.directory.join(breakGlassID, "acme", true)
+
+	strangerID := f.account(t, "stranger@other.example")
+	_ = strangerID
+
+	// Requiring SSO needs an enabled provider.
+	f.expect(t, f.do(t, "PUT", tenantAcmeHost, "/sso/policy", adminSession,
+		`{"sso_required":true}`), 409)
+
+	f.createProvider(t, adminSession, 201)
+
+	policy := f.do(t, "PUT", tenantAcmeHost, "/sso/policy", adminSession,
+		`{"sso_required":true}`)
+	f.expect(t, policy, 200)
+
+	if !strings.Contains(policy.Body.String(), `"sso_required":true`) {
+		t.Fatalf("policy not reported: %s", policy.Body.String())
+	}
+
+	// A non-exempt member is refused with the generic wrong-password denial.
+	f.signin(t, "member@acme.example", 401)
+
+	// The exempt break-glass subject can still sign in, and it is audited.
+	f.signin(t, "breakglass@acme.example", 200)
+
+	exempted := 0
+
+	for _, event := range f.passwords.all() {
+		if event.Type == password.EventSSOExemptSignIn &&
+			event.Actor == breakGlassID && event.Tenant == "acme" {
+			exempted++
+		}
+	}
+
+	if exempted != 1 {
+		t.Fatalf("expected one exemption event: %+v", f.passwords.all())
+	}
+
+	// A subject outside every SSO-required tenant is unchanged.
+	f.signin(t, "stranger@other.example", 200)
+
+	// SSO is the way in for the tenant.
+	response := f.ssoSignIn(t, tenantAcmeHost, tenantAcmeHost)
+	f.expect(t, response, http.StatusSeeOther)
+
+	// Policy changes are audited with the authenticated actor.
+	found := false
+
+	for _, event := range f.admin.all() {
+		found = found || event.Type == oidc.EventSSOPolicy &&
+			event.Actor == adminID && event.Tenant == "acme" &&
+			event.Change == "sso_required=true"
+	}
+
+	if !found {
+		t.Fatalf("policy change not audited: %+v", f.admin.all())
+	}
+
+	// A provider cannot be deleted while SSO is required.
+	f.expect(t, f.do(t, "DELETE", tenantAcmeHost, "/sso/provider",
+		adminSession, ""), 409)
+
+	// Clearing the policy restores password sign-in.
+	f.expect(t, f.do(t, "PUT", tenantAcmeHost, "/sso/policy", adminSession,
+		`{"sso_required":false}`), 200)
+	f.signin(t, "member@acme.example", 200)
+
+	f.expect(t, f.do(t, "DELETE", tenantAcmeHost, "/sso/provider",
+		adminSession, ""), 204)
+}
+
+// The runtime refuses to start without the process-level keys.
+func TestCandidateTenantOIDCRequiresKeys(t *testing.T) {
+	url := os.Getenv("PLUTO_CLI_TEST_DATABASE_URL")
+	if url == "" {
+		t.Fatal("tenant OIDC fixture needs PLUTO_CLI_TEST_DATABASE_URL")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(pool.Close)
+
+	cfg, err := config.LoadFrom(func(name string) (string, bool) {
+		return url, name == config.Prefix+"DATABASE_URL"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if _, err := app.NewCandidateRuntime(
+		ctx, cfg, pool, logger, cache.Disabled{}, "test",
+		map[string]string{}, credentials.Integrations{
+			TenantOIDC: credentials.TenantOIDC{
+				TenantKey: func(*http.Request) (string, error) {
+					return "", nil
+				},
+				RedirectURL: func(string) string {
+					return ""
+				},
+				TenantID: func(context.Context, string) (string, error) {
+					return "", nil
+				},
+				Membership:     &tenantDirectory{},
+				PasswordEvents: &tenantPasswordEvents{},
+				AdminEvents:    &tenantAdminEvents{},
+			},
+		},
+	); err == nil {
+		t.Fatal("runtime started without the tenant OIDC keys")
+	}
+}

@@ -1,0 +1,659 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	auth "github.com/plutoframework/pluto-auth"
+	"github.com/plutoframework/pluto-auth/httpauth"
+	"github.com/plutoframework/pluto-auth/methods/oidc"
+	"github.com/plutoframework/pluto-auth/methods/oidc/oidchttp"
+	"github.com/plutoframework/pluto-auth/methods/password"
+	oidcpostgres "github.com/plutoframework/pluto-auth/stores/postgres/oidc"
+	rbac "github.com/plutoframework/pluto-rbac"
+	identitygate "github.com/plutoframework/pluto-rbac/identity"
+
+	"{{.Module}}/internal/auth/credentials"
+	"{{.Module}}/internal/config"
+	commonDomain "{{.Module}}/internal/domain"
+	"{{.Module}}/internal/paths"
+	"{{.Module}}/internal/transport"
+)
+
+// Resources the administration gates authorize. The policy accepts exactly
+// these, so a gate can never be reused for another resource.
+const (
+	tenantSSOProviderResource = "sso:provider"
+	tenantSSOPolicyResource   = "sso:policy"
+
+	// tenantSSOPending bounds pending sign-in transactions across tenants.
+	tenantSSOPending = 10000
+)
+
+// candidateTenantSSO is the managed half of per-tenant OIDC. It owns the one
+// SignInGate: the same instance is passed to the local credential store, to
+// the password lifecycle and to any second-factor store the application
+// composes, because the password service refuses a gate its store does not
+// enforce. The tenant key, the callback URL, membership, the exemption and the
+// audit sinks come only from the authored credentials.TenantOIDC.
+type candidateTenantSSO struct {
+	gate      *password.SignInGate
+	providers *oidcpostgres.ProviderStore
+	admin     *oidc.TenantAdmin
+	pool      *pgxpool.Pool
+	tenant    credentials.TenantOIDC
+	settings  config.TenantOIDC
+}
+
+// validateTenantSSO refuses to start until every required authored function,
+// sink and key is present. Nothing is defaulted and nothing is a no-op.
+func validateTenantSSO(
+	settings config.TenantOIDC,
+	tenant credentials.TenantOIDC,
+) error {
+	for _, missing := range []struct {
+		absent bool
+		name   string
+	}{
+		{tenant.TenantKey == nil, "TenantKey"},
+		{tenant.RedirectURL == nil, "RedirectURL"},
+		{tenant.TenantID == nil, "TenantID"},
+		{tenant.Membership == nil, "Membership"},
+		{tenant.PasswordEvents == nil, "PasswordEvents"},
+		{tenant.AdminEvents == nil, "AdminEvents"},
+	} {
+		if missing.absent {
+			return errors.New(
+				"tenant OIDC requires an authored " + missing.name +
+					" in internal/auth/credentials/integrations.go")
+		}
+	}
+
+	if len(settings.TransactionKey) != 32 || len(settings.SecretKey) != 32 {
+		return errors.New(
+			"tenant OIDC requires {{.Manifest.Project.EnvPrefix}}" +
+				"TENANT_OIDC_TRANSACTION_KEY and " +
+				"{{.Manifest.Project.EnvPrefix}}TENANT_OIDC_SECRET_KEY " +
+				"(base64, 32 bytes each)")
+	}
+
+	return nil
+}
+
+// newCandidateTenantSSO builds the policy and provider stores, the audited
+// administration API and the one sign-in gate.
+func newCandidateTenantSSO(
+	pool *pgxpool.Pool,
+	settings config.TenantOIDC,
+	tenant credentials.TenantOIDC,
+) (*candidateTenantSSO, error) {
+	if pool == nil {
+		return nil, errors.New("invalid tenant OIDC composition")
+	}
+
+	if err := validateTenantSSO(settings, tenant); err != nil {
+		return nil, err
+	}
+
+	policies, err := oidcpostgres.NewPolicies(pool)
+	if err != nil {
+		return nil, errors.New("tenant OIDC policy configuration failed")
+	}
+
+	protector, err := oidc.NewAESProtector(
+		settings.SecretKeyID,
+		map[uint32][]byte{settings.SecretKeyID: settings.SecretKey},
+	)
+	if err != nil {
+		return nil, errors.New("tenant OIDC secret key configuration failed")
+	}
+
+	providers, err := oidcpostgres.NewProviders(pool, protector)
+	if err != nil {
+		return nil, errors.New("tenant OIDC provider configuration failed")
+	}
+
+	admin, err := oidc.NewTenantAdmin(oidc.TenantAdminConfig{
+		Providers: providers,
+		Policies:  policies,
+		Events:    tenant.AdminEvents,
+	})
+	if err != nil {
+		return nil, errors.New("tenant OIDC administration failed")
+	}
+
+	gate, err := password.NewSignInGate(password.SignInGateConfig{
+		Membership: tenant.Membership,
+		Policies:   policies,
+		Events:     tenant.PasswordEvents,
+		Exempt:     tenant.Exempt,
+	})
+	if err != nil {
+		return nil, errors.New("tenant OIDC sign-in gate failed")
+	}
+
+	return &candidateTenantSSO{
+		gate:      gate,
+		providers: providers,
+		admin:     admin,
+		pool:      pool,
+		tenant:    tenant,
+		settings:  settings,
+	}, nil
+}
+
+// handler mounts per-tenant begin and callback. The tenant key and the
+// callback URL come only from the authored functions; the session is issued by
+// the same fenced manager as password sign-in.
+func (s *candidateTenantSSO) handler(
+	authentication transport.Authentication,
+	cfg config.Config,
+	ingress func(http.Handler) http.Handler,
+) (http.Handler, error) {
+	if s == nil || authentication.Manager == nil || ingress == nil {
+		return nil, errors.New("invalid tenant OIDC composition")
+	}
+
+	pending, err := oidcpostgres.New(
+		s.pool,
+		s.settings.TransactionKey,
+		tenantSSOPending,
+	)
+	if err != nil {
+		return nil, errors.New("tenant OIDC persistence configuration failed")
+	}
+
+	service, err := oidc.NewTenantService(oidc.TenantConfig{
+		Providers:       s.providers,
+		Transactions:    pending,
+		Accounts:        pending,
+		Sessions:        authentication.Manager,
+		RedirectURL:     s.tenant.RedirectURL,
+		HTTPClient:      s.tenant.HTTPClient,
+		AllowEnrollment: s.settings.AllowEnrollment,
+	})
+	if err != nil {
+		return nil, errors.New("tenant OIDC authentication configuration failed")
+	}
+
+	return oidchttp.NewTenant(service, oidchttp.TenantConfig{
+		Config: oidchttp.Config{
+			Transport: httpauth.Config{
+				TrustedOrigins: cfg.Auth.TrustedOrigins,
+			},
+			Ingress:         ingress,
+			SuccessPath:     {{q .Manifest.Auth.TenantOIDC.Success}},
+			CookieNamespace: {{q .Module}} + ":tenant-oidc",
+		},
+		TenantKey: s.tenant.TenantKey,
+	})
+}
+
+// candidateTenantAdmin serves the RBAC-gated provider and policy operations.
+// Each one verifies the live session, the membership of the administrator in
+// the tenant the authored resolver names and the declared permission before
+// anything changes, and the actor of the audit event is the authenticated
+// subject of that verification, never a request field.
+type candidateTenantAdmin struct {
+	admin     *oidc.TenantAdmin
+	tenant    credentials.TenantOIDC
+	providers *identitygate.Gate
+	policy    *identitygate.Gate
+}
+
+// tenantSSOResource admits exactly the declared resource inside a tenant.
+func tenantSSOResource(resource string) rbac.ResourcePolicyFunc {
+	return func(
+		_ context.Context,
+		request rbac.Request,
+		id string,
+	) error {
+		if id != resource || request.Scope.TenantID == "" {
+			return rbac.ErrForbidden
+		}
+
+		return nil
+	}
+}
+
+func newTenantSSOGate(
+	authorizer *rbac.Authorizer,
+	manager *auth.Manager,
+	memberships identitygate.MembershipVerifier,
+	permission, resource string,
+) (*identitygate.Gate, error) {
+	requirement, err := authorizer.Require(rbac.PermissionID(permission))
+	if err != nil {
+		return nil, err
+	}
+
+	scoped, err := requirement.WithResourcePolicy(tenantSSOResource(resource))
+	if err != nil {
+		return nil, err
+	}
+
+	return identitygate.New(manager, scoped, memberships)
+}
+
+// administration builds the gated administration operations.
+func (s *candidateTenantSSO) administration(
+	authorizer *rbac.Authorizer,
+	manager *auth.Manager,
+	memberships identitygate.MembershipVerifier,
+) (*candidateTenantAdmin, error) {
+	if s == nil || authorizer == nil || manager == nil || memberships == nil {
+		return nil, errors.New("invalid tenant OIDC administration")
+	}
+
+	providers, err := newTenantSSOGate(
+		authorizer,
+		manager,
+		memberships,
+		{{q .Manifest.Auth.TenantOIDC.Providers}},
+		tenantSSOProviderResource,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	policy, err := newTenantSSOGate(
+		authorizer,
+		manager,
+		memberships,
+		{{q .Manifest.Auth.TenantOIDC.Policy}},
+		tenantSSOPolicyResource,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &candidateTenantAdmin{
+		admin:     s.admin,
+		tenant:    s.tenant,
+		providers: providers,
+		policy:    policy,
+	}, nil
+}
+
+// within runs one administration change as the verified subject. The tenant
+// key comes from the authored resolver, the application tenant from the
+// authored mapping of that key, and the gate verifies the session, the
+// membership and the permission in exactly that tenant.
+func (a *candidateTenantAdmin) within(
+	w http.ResponseWriter,
+	r *http.Request,
+	gate *identitygate.Gate,
+	resource string,
+	run func(ctx context.Context, actor, tenantKey string) error,
+) bool {
+	identity, ok := httpauth.IdentityFromContext(r.Context())
+	if !ok || identity == nil {
+		transport.OperationError(w, r, commonDomain.ErrUnauthenticated)
+
+		return false
+	}
+{{- if .Manifest.DeviceOn}}
+
+	// A delegated client never administers sign-in: that needs the owner's
+	// own interactive session.
+	if _, delegated := identity.Delegation(); delegated {
+		transport.OperationError(w, r, commonDomain.ErrForbidden)
+
+		return false
+	}
+{{- end}}
+
+	key, err := a.tenant.TenantKey(r)
+	if err != nil || oidc.ValidateTenantKey(key) != nil {
+		transport.OperationError(w, r, commonDomain.ErrForbidden)
+
+		return false
+	}
+
+	tenantID, err := a.tenant.TenantID(r.Context(), key)
+	if err != nil || tenantID == "" {
+		transport.OperationError(w, r, commonDomain.ErrForbidden)
+
+		return false
+	}
+
+	err = gate.Within(
+		r.Context(),
+		identity,
+		tenantID,
+		resource,
+		func(ctx context.Context, execution *identitygate.Execution) error {
+			if execution.TenantID() != tenantID {
+				return commonDomain.ErrForbidden
+			}
+
+			return run(ctx, execution.SubjectID(), key)
+		},
+	)
+	if err != nil {
+		writeTenantSSOError(w, r, err)
+
+		return false
+	}
+
+	return true
+}
+
+// writeTenantSSOError maps administration failures to stable, redacted
+// responses. Provider details never reach the client.
+func writeTenantSSOError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, oidc.ErrProviderNotFound):
+		transport.Error(w, r, http.StatusNotFound, "not_found")
+	case errors.Is(err, oidc.ErrProviderExists),
+		errors.Is(err, oidc.ErrSSOUnavailable),
+		errors.Is(err, oidc.ErrSSORequiredActive):
+		transport.Error(w, r, http.StatusConflict, "conflict")
+	case errors.Is(err, oidc.ErrInvalidProvider),
+		errors.Is(err, oidc.ErrSecretRequired):
+		transport.Error(w, r, http.StatusBadRequest, "invalid_input")
+	case errors.Is(err, oidc.ErrActorRequired):
+		transport.Error(w, r, http.StatusForbidden, "forbidden")
+	default:
+		transport.OperationError(w, r, err)
+	}
+}
+
+func tenantSSOProvider(provider oidc.Provider) paths.TenantSSOProviderResponse {
+	return paths.TenantSSOProviderResponse{
+		Data: paths.TenantSSOProvider{
+			ID:              provider.ID,
+			Issuer:          provider.Issuer,
+			ClientID:        provider.ClientID,
+			AllowedDomains:  provider.AllowedDomains,
+			Disabled:        provider.Disabled,
+			Version:         provider.Version,
+			CreatedAt:       provider.CreatedAt,
+			UpdatedAt:       provider.UpdatedAt,
+			SecretRotatedAt: provider.SecretRotatedAt,
+		},
+	}
+}
+
+func tenantSSOPolicy(policy oidc.TenantPolicy) paths.TenantSSOPolicyResponse {
+	return paths.TenantSSOPolicyResponse{
+		Data: paths.TenantSSOPolicy{
+			SSORequired: policy.SSORequired,
+			Version:     policy.Version,
+			UpdatedAt:   policy.UpdatedAt,
+		},
+	}
+}
+
+// registerCandidateTenantAdmin mounts the provider and policy operations
+// through the managed registrar, so authentication, the declared permission
+// and feature gates apply before the gated operation runs.
+func registerCandidateTenantAdmin(
+	reg transport.Registrar,
+	admin *candidateTenantAdmin,
+	bodyLimit int64,
+) {
+	reg.Handle(
+		paths.TenantSSOProviderGet,
+		func(w http.ResponseWriter, r *http.Request) {
+			var provider oidc.Provider
+
+			if !admin.within(
+				w, r, admin.providers, tenantSSOProviderResource,
+				func(ctx context.Context, _, key string) error {
+					var err error
+
+					provider, err = admin.admin.GetProvider(ctx, key)
+
+					return err
+				},
+			) {
+				return
+			}
+
+			transport.JSON(
+				w,
+				paths.TenantSSOProviderGet.SuccessStatus,
+				tenantSSOProvider(provider),
+			)
+		},
+	)
+
+	reg.Handle(
+		paths.TenantSSOProviderCreate,
+		func(w http.ResponseWriter, r *http.Request) {
+			var input paths.TenantSSOProviderInput
+			if !transport.Decode(w, r, &input, bodyLimit) {
+				return
+			}
+
+			var provider oidc.Provider
+
+			if !admin.within(
+				w, r, admin.providers, tenantSSOProviderResource,
+				func(ctx context.Context, actor, key string) error {
+					var err error
+
+					provider, err = admin.admin.CreateProvider(
+						ctx,
+						actor,
+						oidc.NewProvider{
+							TenantKey:      key,
+							Issuer:         input.Issuer,
+							ClientID:       input.ClientID,
+							ClientSecret:   oidc.Secret(input.ClientSecret),
+							AllowedDomains: input.AllowedDomains,
+						},
+					)
+
+					return err
+				},
+			) {
+				return
+			}
+
+			transport.JSON(
+				w,
+				paths.TenantSSOProviderCreate.SuccessStatus,
+				tenantSSOProvider(provider),
+			)
+		},
+	)
+
+	reg.Handle(
+		paths.TenantSSOProviderUpdate,
+		func(w http.ResponseWriter, r *http.Request) {
+			var input paths.TenantSSOProviderInput
+			if !transport.Decode(w, r, &input, bodyLimit) {
+				return
+			}
+
+			var provider oidc.Provider
+
+			if !admin.within(
+				w, r, admin.providers, tenantSSOProviderResource,
+				func(ctx context.Context, actor, key string) error {
+					var err error
+
+					provider, err = admin.admin.UpdateProvider(
+						ctx,
+						actor,
+						key,
+						oidc.ProviderUpdate{
+							Issuer:         input.Issuer,
+							ClientID:       input.ClientID,
+							ClientSecret:   oidc.Secret(input.ClientSecret),
+							AllowedDomains: input.AllowedDomains,
+						},
+					)
+
+					return err
+				},
+			) {
+				return
+			}
+
+			transport.JSON(
+				w,
+				paths.TenantSSOProviderUpdate.SuccessStatus,
+				tenantSSOProvider(provider),
+			)
+		},
+	)
+
+	reg.Handle(
+		paths.TenantSSOProviderRotate,
+		func(w http.ResponseWriter, r *http.Request) {
+			var input paths.TenantSSOSecretInput
+			if !transport.Decode(w, r, &input, bodyLimit) {
+				return
+			}
+
+			var provider oidc.Provider
+
+			if !admin.within(
+				w, r, admin.providers, tenantSSOProviderResource,
+				func(ctx context.Context, actor, key string) error {
+					var err error
+
+					provider, err = admin.admin.RotateProviderSecret(
+						ctx,
+						actor,
+						key,
+						oidc.Secret(input.ClientSecret),
+					)
+
+					return err
+				},
+			) {
+				return
+			}
+
+			transport.JSON(
+				w,
+				paths.TenantSSOProviderRotate.SuccessStatus,
+				tenantSSOProvider(provider),
+			)
+		},
+	)
+
+	for _, toggle := range []struct {
+		endpoint paths.Endpoint
+		change   func(
+			*oidc.TenantAdmin,
+			context.Context,
+			string,
+			string,
+		) (oidc.Provider, error)
+	}{
+		{paths.TenantSSOProviderDisable, (*oidc.TenantAdmin).DisableProvider},
+		{paths.TenantSSOProviderEnable, (*oidc.TenantAdmin).EnableProvider},
+	} {
+		reg.Handle(
+			toggle.endpoint,
+			func(w http.ResponseWriter, r *http.Request) {
+				var provider oidc.Provider
+
+				if !admin.within(
+					w, r, admin.providers, tenantSSOProviderResource,
+					func(ctx context.Context, actor, key string) error {
+						var err error
+
+						provider, err = toggle.change(
+							admin.admin, ctx, actor, key)
+
+						return err
+					},
+				) {
+					return
+				}
+
+				transport.JSON(
+					w,
+					toggle.endpoint.SuccessStatus,
+					tenantSSOProvider(provider),
+				)
+			},
+		)
+	}
+
+	reg.Handle(
+		paths.TenantSSOProviderDelete,
+		func(w http.ResponseWriter, r *http.Request) {
+			if !admin.within(
+				w, r, admin.providers, tenantSSOProviderResource,
+				func(ctx context.Context, actor, key string) error {
+					return admin.admin.DeleteProvider(ctx, actor, key)
+				},
+			) {
+				return
+			}
+
+			w.WriteHeader(paths.TenantSSOProviderDelete.SuccessStatus)
+		},
+	)
+
+	reg.Handle(
+		paths.TenantSSOPolicyGet,
+		func(w http.ResponseWriter, r *http.Request) {
+			var policy oidc.TenantPolicy
+
+			if !admin.within(
+				w, r, admin.policy, tenantSSOPolicyResource,
+				func(ctx context.Context, _, key string) error {
+					var err error
+
+					policy, err = admin.admin.GetPolicy(ctx, key)
+
+					return err
+				},
+			) {
+				return
+			}
+
+			transport.JSON(
+				w,
+				paths.TenantSSOPolicyGet.SuccessStatus,
+				tenantSSOPolicy(policy),
+			)
+		},
+	)
+
+	reg.Handle(
+		paths.TenantSSOPolicySet,
+		func(w http.ResponseWriter, r *http.Request) {
+			var input paths.TenantSSOPolicyInput
+			if !transport.Decode(w, r, &input, bodyLimit) {
+				return
+			}
+
+			var policy oidc.TenantPolicy
+
+			if !admin.within(
+				w, r, admin.policy, tenantSSOPolicyResource,
+				func(ctx context.Context, actor, key string) error {
+					var err error
+
+					policy, err = admin.admin.SetSSORequired(
+						ctx,
+						actor,
+						key,
+						input.SSORequired,
+					)
+
+					return err
+				},
+			) {
+				return
+			}
+
+			transport.JSON(
+				w,
+				paths.TenantSSOPolicySet.SuccessStatus,
+				tenantSSOPolicy(policy),
+			)
+		},
+	)
+}

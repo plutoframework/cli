@@ -3,6 +3,7 @@ package project
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -50,6 +51,10 @@ func CandidatePins(profile BoundaryProfile) (map[string]string, error) {
 			known[library.modulePath(suffix)] = true
 		}
 
+		for _, suffix := range library.optional {
+			known[library.modulePath(suffix)] = true
+		}
+
 		if library.revision != "" {
 			return nil, fmt.Errorf(
 				"candidate %s revision %s must be resolved to verified "+
@@ -73,10 +78,16 @@ func CandidatePins(profile BoundaryProfile) (map[string]string, error) {
 
 		revision := ""
 
-		for _, suffix := range library.modules {
+		bound := append(slices.Clone(library.modules), library.optional...)
+
+		for _, suffix := range bound {
 			module := library.modulePath(suffix)
 
 			version, ok := profile.Pins[module]
+			if !ok && slices.Contains(library.optional, suffix) {
+				continue
+			}
+
 			if !ok {
 				return nil, fmt.Errorf(
 					"candidate %s pins require an exact version for %s",

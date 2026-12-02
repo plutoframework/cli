@@ -76,7 +76,7 @@ func New(options Options) *cobra.Command {
 		options.Directory = "."
 	}
 
-	project.CLIVersion = options.Version
+	project.SetCLIVersion(options.Version)
 
 	root := &cobra.Command{
 		Use:   "pluto",

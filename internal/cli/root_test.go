@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"text/template"
 	"time"
@@ -27,8 +28,18 @@ func temporary(t *testing.T) string {
 	return path
 }
 
+// lintMu serializes golangci-lint, run directly or through pluto fmt and vet.
+// It refuses to start while another instance holds its lock, and the generated
+// application tests that run it are parallel.
+var lintMu sync.Mutex
+
 func invoke(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
+
+	if len(args) > 0 && (args[0] == "fmt" || args[0] == "vet") {
+		lintMu.Lock()
+		defer lintMu.Unlock()
+	}
 
 	var output bytes.Buffer
 
@@ -43,7 +54,7 @@ func invoke(t *testing.T, dir string, args ...string) (string, error) {
 	)
 	command.SetArgs(args)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	err := command.ExecuteContext(ctx)
@@ -65,7 +76,12 @@ func mustInvoke(t *testing.T, dir string, args ...string) string {
 func external(t *testing.T, dir, name string, args ...string) string {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	if name == "golangci-lint" {
+		lintMu.Lock()
+		defer lintMu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	command := exec.CommandContext(ctx, name, args...)
@@ -189,6 +205,8 @@ func TestHelpVersionAndExit(t *testing.T) {
 }
 
 func TestGeneratedApplications(t *testing.T) {
+	t.Parallel()
+
 	for _, multi := range []bool{false, true} {
 		name := "single"
 		if multi {
@@ -196,6 +214,8 @@ func TestGeneratedApplications(t *testing.T) {
 		}
 
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			root := temporary(t)
 
 			args := []string{

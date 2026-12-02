@@ -25,7 +25,9 @@ type Config struct {
 	Auth     Auth
 	{{if .OIDC}}
 
-	OIDC OIDC{{end}}
+	OIDC OIDC{{end}}{{if .Manifest.TenantOIDCOn}}
+
+	TenantOIDC TenantOIDC{{end}}
 }
 
 type Auth struct {
@@ -223,6 +225,11 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	{{if .OIDC}}
 
 	cfg.OIDC, err = loadOIDC(lookup)
+	if err != nil {
+		return Config{}, err
+	}{{end}}{{if .Manifest.TenantOIDCOn}}
+
+	cfg.TenantOIDC, err = loadTenantOIDC(lookup)
 	if err != nil {
 		return Config{}, err
 	}{{end}}

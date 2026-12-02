@@ -32,6 +32,10 @@ func permissionDeclarations(m Manifest) ([]byte, error) {
 		}
 	}
 
+	for _, permission := range m.TenantOIDCPermissions() {
+		permissions[permission] = true
+	}
+
 	keys := make([]string, 0, len(permissions))
 	for permission := range permissions {
 		keys = append(keys, permission)

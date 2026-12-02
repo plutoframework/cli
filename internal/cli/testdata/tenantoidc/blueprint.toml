@@ -1,0 +1,7 @@
+[auth.tenant_oidc]
+
+[[roles]]
+id = "sso_admin"
+name = "SSO administrator"
+description = "Manages tenant sign-in providers and the SSO-required policy."
+permissions = ["sso.providers.manage", "sso.policy.manage"]

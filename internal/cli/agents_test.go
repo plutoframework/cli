@@ -10,10 +10,14 @@ import (
 )
 
 func TestAgentScaffoldConsumers(t *testing.T) {
+	t.Parallel()
+
 	for _, multi := range []bool{false, true} {
 		t.Run(
 			map[bool]string{false: "single", true: "multi"}[multi],
 			func(t *testing.T) {
+				t.Parallel()
+
 				root := temporary(t)
 
 				args := []string{

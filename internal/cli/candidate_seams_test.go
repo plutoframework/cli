@@ -49,6 +49,8 @@ func seamDiagnostics(root string) map[string]bool {
 // blueprint. The generators, canonical checks, sqlc and a real Postgres prove
 // the whole seam; negative fixtures prove authored code cannot bypass a gate.
 func TestCandidateAuthoredSeamEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	if os.Getenv("PLUTO_CLI_CANDIDATE_PROFILE") != "1" {
 		t.Skip("explicit local candidate profile disabled")
 	}

@@ -31,6 +31,10 @@ const maxAuthEventTenants = 16
 type AuthSection struct {
 	Events *AuthEvents `toml:"events,omitempty"`
 	Device *AuthDevice `toml:"device,omitempty"`
+
+	// TenantOIDC declares per-tenant OIDC providers and the SSO-required
+	// password gate; see manifest_tenantoidc.go.
+	TenantOIDC *AuthTenantOIDC `toml:"tenant_oidc,omitempty"`
 }
 
 // AuthEvents declares the authored operation the managed sign-in, OIDC
@@ -62,7 +66,7 @@ func (e AuthEvents) Closed() bool {
 // Kinds lists the event kinds the capabilities enable.
 func (m Manifest) AuthEventKinds() []string {
 	kinds := []string{AuthEventLogin, AuthEventLogout}
-	if m.Capabilities.OIDC {
+	if m.Capabilities.OIDC || m.TenantOIDCOn() {
 		kinds = append(kinds, AuthEventOIDCLogin)
 	}
 
@@ -124,7 +128,7 @@ func (m Manifest) tableByID(id string) (Table, bool) {
 
 func validateAuthEvents(m Manifest) error {
 	if !m.AuthEventsOn() {
-		if m.Auth != nil && !m.DeviceOn() {
+		if m.Auth != nil && !m.DeviceOn() && !m.TenantOIDCOn() {
 			return fmt.Errorf("[auth] declares nothing; remove it")
 		}
 

@@ -16,8 +16,12 @@ import (
 )
 
 func TestStateScaffoldConsumers(t *testing.T) {
+	t.Parallel()
+
 	for _, tenancy := range []string{"single", "multi"} {
 		t.Run(tenancy, func(t *testing.T) {
+			t.Parallel()
+
 			root := temporary(t)
 
 			args := []string{

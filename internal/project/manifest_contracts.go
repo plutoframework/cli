@@ -12,7 +12,7 @@ import (
 // that.
 func ValidateManifestContracts(m Manifest) error {
 	if err := ValidateBoundaryProfile(
-		m.Boundary,
+		m.BoundaryBindings(),
 		m.Capabilities.Tenancy,
 	); err != nil {
 		return err
@@ -41,6 +41,8 @@ func ValidateManifestContracts(m Manifest) error {
 			permissions = append(permissions, operation.Permission)
 		}
 	}
+
+	permissions = append(permissions, m.TenantOIDCPermissions()...)
 
 	if err := validateJobs(m.Jobs); err != nil {
 		return err

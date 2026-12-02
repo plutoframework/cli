@@ -243,7 +243,20 @@ func proposeRequired(w *Workspace, m project.Manifest) error {
 		return nil
 	}
 
-	role, err := project.ProposeRuntimeRoleMigration(w.Root, m, proposals)
+	oidc, err := project.ProposeTenantOIDCMigrations(w.Root, m, proposals)
+	if err != nil {
+		return fmt.Errorf("tenant OIDC migrations: %w", err)
+	}
+
+	taken := map[string][]byte{}
+
+	for _, group := range []map[string][]byte{proposals, oidc} {
+		for name, source := range group {
+			taken[name] = source
+		}
+	}
+
+	role, err := project.ProposeRuntimeRoleMigration(w.Root, m, taken)
 	if err != nil {
 		return fmt.Errorf("runtime role migration: %w", err)
 	}
@@ -253,7 +266,7 @@ func proposeRequired(w *Workspace, m project.Manifest) error {
 		return err
 	}
 
-	for _, group := range []map[string][]byte{proposals, role, stubs} {
+	for _, group := range []map[string][]byte{proposals, oidc, role, stubs} {
 		for name, source := range group {
 			if _, exists, err := w.Read(name); err != nil {
 				return err

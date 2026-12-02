@@ -13,8 +13,12 @@ import (
 )
 
 func TestGeneratedCaches(t *testing.T) {
+	t.Parallel()
+
 	for _, mode := range []string{"none", "memory", "valkey"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+
 			root := temporary(t)
 
 			args := []string{

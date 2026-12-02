@@ -28,6 +28,19 @@ type BoundaryProfile struct {
 	RBACRevision string `toml:"-"`
 	CoreRevision string `toml:"-"`
 	JobsRevision string `toml:"-"`
+
+	// TenantOIDC binds the OIDC method and store modules a declared
+	// [auth.tenant_oidc] needs. It is derived from the declaration (see
+	// Manifest.BoundaryBindings) or requested by pluto init; never stored.
+	TenantOIDC bool `toml:"-"`
+}
+
+// WithTenantOIDC returns the profile with the per-tenant OIDC modules bound
+// or not. Without them the profile is exactly the earlier one.
+func (profile BoundaryProfile) WithTenantOIDC(on bool) BoundaryProfile {
+	profile.TenantOIDC = on
+
+	return profile
 }
 
 // candidateLibrary is one framework repository and the modules the candidate
@@ -36,33 +49,47 @@ type candidateLibrary struct {
 	name             string
 	source, revision string
 	modules          []string
+
+	// optional modules are bound only for a declaration that needs them. A
+	// pin of one is still accepted and verified when present.
+	optional []string
 }
 
+// tenantOIDCModules are the library modules per-tenant OIDC adds.
+var tenantOIDCModules = []string{"methods/oidc", "stores/postgres/oidc"}
+
 func candidateLibraries(profile BoundaryProfile) []candidateLibrary {
+	auth := candidateLibrary{
+		name:     "pluto-auth",
+		source:   profile.AuthSource,
+		revision: profile.AuthRevision,
+		modules:  []string{"", "stores/postgres", "methods/password"},
+		optional: tenantOIDCModules,
+	}
+	if profile.TenantOIDC {
+		auth.modules = append(auth.modules, tenantOIDCModules...)
+		auth.optional = nil
+	}
+
 	return []candidateLibrary{
+		auth,
 		{
-			"pluto-auth",
-			profile.AuthSource,
-			profile.AuthRevision,
-			[]string{"", "stores/postgres", "methods/password"},
+			name:     "pluto-rbac",
+			source:   profile.RBACSource,
+			revision: profile.RBACRevision,
+			modules:  []string{"", "identity"},
 		},
 		{
-			"pluto-rbac",
-			profile.RBACSource,
-			profile.RBACRevision,
-			[]string{"", "identity"},
+			name:     "pluto-core",
+			source:   profile.CoreSource,
+			revision: profile.CoreRevision,
+			modules:  []string{"", "stores/postgres"},
 		},
 		{
-			"pluto-core",
-			profile.CoreSource,
-			profile.CoreRevision,
-			[]string{"", "stores/postgres"},
-		},
-		{
-			"pluto-jobs",
-			profile.JobsSource,
-			profile.JobsRevision,
-			[]string{"", "stores/postgres"},
+			name:     "pluto-jobs",
+			source:   profile.JobsSource,
+			revision: profile.JobsRevision,
+			modules:  []string{"", "stores/postgres"},
 		},
 	}
 }
@@ -105,6 +132,12 @@ func CandidateReplacements(profile BoundaryProfile) (map[string]string, error) {
 			profile.JobsSource != "" {
 			return nil, fmt.Errorf(
 				"published boundary profile forbids candidate source paths",
+			)
+		}
+
+		if profile.TenantOIDC {
+			return nil, fmt.Errorf(
+				"per-tenant OIDC requires the candidate boundary profile",
 			)
 		}
 

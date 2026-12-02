@@ -67,6 +67,16 @@ func addCandidateSourceFlags(
 			"Absolute candidate Pluto Jobs checkout",
 		)
 
+	command.Flags().
+		BoolVar(
+			&profile.TenantOIDC,
+			"candidate-tenant-oidc",
+			profile.TenantOIDC,
+			"Bind the OIDC method and store modules per-tenant OIDC needs "+
+				"when resolving candidate revisions; declare "+
+				"[auth.tenant_oidc] with a blueprint",
+		)
+
 	for _, revision := range []struct {
 		target *string
 		name   string

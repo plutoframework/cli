@@ -241,13 +241,12 @@ func addBlueprintCommand(options Options) *cobra.Command {
 			}
 
 			if blueprint.Auth != nil {
-				if manifest.Auth != nil {
-					return fmt.Errorf(
-						"blueprint cannot replace existing [auth]",
-					)
+				merged, err := mergeBlueprintAuth(manifest.Auth, blueprint.Auth)
+				if err != nil {
+					return err
 				}
 
-				manifest.Auth = blueprint.Auth
+				manifest.Auth = merged
 			}
 
 			if blueprint.Database != nil {
@@ -337,7 +336,16 @@ func addBlueprintCommand(options Options) *cobra.Command {
 				}
 			}
 
-			if blueprint.Database != nil || len(blueprint.Tables) > 0 {
+			if manifest.TenantOIDCOn() {
+				if err := merge(
+					project.ProposeTenantOIDCMigrations(root, manifest, files),
+				); err != nil {
+					return err
+				}
+			}
+
+			if blueprint.Database != nil || len(blueprint.Tables) > 0 ||
+				(blueprint.Auth != nil && blueprint.Auth.TenantOIDC != nil) {
 				if err := merge(
 					project.ProposeRuntimeRoleMigration(root, manifest, files),
 				); err != nil {
@@ -403,13 +411,26 @@ func applyBlueprintChange(
 		}
 	}
 
+	// Turning per-tenant OIDC on for a pinned project re-proves the pins
+	// against the tenant OIDC and sign-in gate APIs before anything is
+	// written; pluto init and migrate do the same through their flag.
+	if manifest.TenantOIDCOn() && !old.TenantOIDCOn() &&
+		len(manifest.Boundary.Pins) > 0 {
+		if _, err := project.VerifyCandidatePins(
+			cmd.Context(),
+			manifest.BoundaryBindings(),
+		); err != nil {
+			return err
+		}
+	}
+
 	files["pluto.toml"], err = project.Encode(manifest)
 	if err != nil {
 		return err
 	}
 
 	files["go.mod"], err = project.ConfigureBoundaryModules(
-		manifest.Boundary,
+		manifest.BoundaryBindings(),
 		len(manifest.Agents) > 0,
 		previous["go.mod"],
 	)
@@ -509,4 +530,26 @@ func blueprintChecksums(current []byte) ([]byte, error) {
 	}
 
 	return []byte(output), nil
+}
+
+// mergeBlueprintAuth adds the declarations a blueprint makes to the existing
+// [auth] section. A declaration the project already has is never replaced.
+// Per-tenant OIDC is the one declaration that may join an existing section,
+// because it is added to a running application with its own migrations.
+func mergeBlueprintAuth(
+	current, added *project.AuthSection,
+) (*project.AuthSection, error) {
+	if current == nil {
+		return added, nil
+	}
+
+	if added.Events != nil || added.Device != nil ||
+		current.TenantOIDC != nil {
+		return nil, fmt.Errorf("blueprint cannot replace existing [auth]")
+	}
+
+	merged := *current
+	merged.TenantOIDC = added.TenantOIDC
+
+	return &merged, nil
 }

@@ -125,6 +125,11 @@ func configureBoundaryModules(
 
 		path, required := replacements[replacement.module]
 		if !required {
+			if candidate && framework && local &&
+				optionalReplacementAllowed(profile, replacement) {
+				continue
+			}
+
 			if candidate && framework && local {
 				return nil, fmt.Errorf(
 					"candidate replacement %s has no declared source",
@@ -430,4 +435,47 @@ func boundaryModuleFields(data []byte) ([][]string, error) {
 	}
 
 	return lines, nil
+}
+
+// optionalReplacementAllowed reports whether a local replacement binds an
+// optional module of a library selected by source, and resolves to exactly
+// that module inside the declared checkout. pluto init can bind such modules
+// before the declaration that needs them exists; they are inert until then.
+func optionalReplacementAllowed(
+	profile BoundaryProfile,
+	replacement boundaryReplacement,
+) bool {
+	if !filepath.IsAbs(replacement.target) || replacement.version != "" {
+		return false
+	}
+
+	for _, library := range candidateLibraries(profile) {
+		if library.source == "" || !filepath.IsAbs(library.source) {
+			continue
+		}
+
+		root, err := filepath.EvalSymlinks(library.source)
+		if err != nil {
+			continue
+		}
+
+		for _, suffix := range library.optional {
+			if library.modulePath(suffix) != replacement.module {
+				continue
+			}
+
+			expected, err := filepath.EvalSymlinks(
+				filepath.Join(root, filepath.FromSlash(suffix)),
+			)
+			if err != nil {
+				return false
+			}
+
+			resolved, err := filepath.EvalSymlinks(replacement.target)
+
+			return err == nil && resolved == expected
+		}
+	}
+
+	return false
 }

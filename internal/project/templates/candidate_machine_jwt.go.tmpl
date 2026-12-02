@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -347,13 +348,16 @@ func (k jwk) parse() (signingKey, bool) {
 			return signingKey{}, false
 		}
 
+		// The ECDH constructor rejects points that are not on the curve.
+		uncompressed := append(append([]byte{4}, x...), y...)
+		if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
+			return signingKey{}, false
+		}
+
 		public := &ecdsa.PublicKey{
 			Curve: elliptic.P256(),
 			X:     new(big.Int).SetBytes(x),
 			Y:     new(big.Int).SetBytes(y),
-		}
-		if !public.Curve.IsOnCurve(public.X, public.Y) {
-			return signingKey{}, false
 		}
 
 		parsed.alg, parsed.key = "ES256", public
