@@ -11,6 +11,8 @@ import (
 )
 
 func TestGeneratedJobs(t *testing.T) {
+	t.Parallel()
+
 	for _, multi := range []bool{false, true} {
 		name := "single"
 		if multi {
@@ -18,6 +20,8 @@ func TestGeneratedJobs(t *testing.T) {
 		}
 
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			root := temporary(t)
 
 			args := []string{
