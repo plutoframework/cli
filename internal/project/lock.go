@@ -28,7 +28,9 @@ const LockPath = ".pluto/managed.lock"
 var cliVersion atomic.Value
 
 // SetCLIVersion records the CLI version stamped into lock headers.
-func SetCLIVersion(version string) { cliVersion.Store(version) }
+func SetCLIVersion(version string) {
+	cliVersion.Store(version)
+}
 
 // CLIVersion returns the version stamped into lock headers.
 func CLIVersion() string {
