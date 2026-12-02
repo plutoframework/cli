@@ -348,9 +348,9 @@ func (k jwk) parse() (signingKey, bool) {
 			return signingKey{}, false
 		}
 
-		// crypto/ecdh rejects a point that is not on the curve.
-		point := append([]byte{4}, append(x, y...)...)
-		if _, err := ecdh.P256().NewPublicKey(point); err != nil {
+		// The ECDH constructor rejects points that are not on the curve.
+		uncompressed := append(append([]byte{4}, x...), y...)
+		if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
 			return signingKey{}, false
 		}
 

@@ -140,7 +140,7 @@ func (m Manifest) Validate() error {
 	}
 
 	if err := ValidateBoundaryProfile(
-		m.Boundary,
+		m.BoundaryBindings(),
 		m.Capabilities.Tenancy,
 	); err != nil {
 		return err
@@ -228,6 +228,16 @@ func (m Manifest) Validate() error {
 			return err
 		}
 
+		if m.TenantOIDCOn() && tenantOIDCReservedPath(e.Path) {
+			return fmt.Errorf(
+				"reserved endpoint %s.%s (%s %s)",
+				e.Group,
+				e.Action,
+				e.Method,
+				canonicalRoute(e.Path),
+			)
+		}
+
 		if err := e.Validate(m.Capabilities.Tenancy == "multi"); err != nil {
 			return err
 		}
@@ -280,6 +290,10 @@ func (m Manifest) Validate() error {
 	}
 
 	if err := validateAuthDevice(m); err != nil {
+		return err
+	}
+
+	if err := validateAuthTenantOIDC(m); err != nil {
 		return err
 	}
 

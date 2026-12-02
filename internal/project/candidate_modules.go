@@ -32,10 +32,10 @@ func inspectCandidateModules(
 		path = "pluto.toml"
 		message += "; go.mod is missing"
 	} else {
-		prunable, scanErr := prunableCandidatePins(root, m.Boundary)
+		prunable, scanErr := prunableCandidatePins(root, m.BoundaryBindings())
 
 		expected, configureErr := configureBoundaryModules(
-			m.Boundary,
+			m.BoundaryBindings(),
 			len(m.Agents) > 0,
 			current,
 			prunable,

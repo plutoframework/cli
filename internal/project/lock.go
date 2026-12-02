@@ -23,21 +23,22 @@ import (
 const LockPath = ".pluto/managed.lock"
 
 // cliVersion is stamped into the lock header. It is informational only;
-// decisions use digests. Commands are built concurrently (parallel tests
-// construct several), so access goes through an atomic value.
-var cliVersion atomic.Value
+// decisions use digests. Commands run concurrently in tests and embedders,
+// so it is atomic rather than a plain variable.
+var cliVersion atomic.Pointer[string]
 
-// SetCLIVersion records the version stamped into the lock header.
+// SetCLIVersion records the version stamped into rendered lock headers.
 func SetCLIVersion(version string) {
-	cliVersion.Store(version)
+	cliVersion.Store(&version)
 }
 
-// CLIVersion returns the version stamped into the lock header, or empty
-// when none was recorded.
+// CLIVersion returns the version stamped into rendered lock headers.
 func CLIVersion() string {
-	version, _ := cliVersion.Load().(string)
+	if version := cliVersion.Load(); version != nil {
+		return *version
+	}
 
-	return version
+	return ""
 }
 
 // Lock maps a managed path to the digest of the last CLI-written content.

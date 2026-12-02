@@ -166,6 +166,7 @@ upgrade, refusing hand-edited ones; see
 
 - [API and integration reference](docs/REFERENCE.md)
 - [Candidate profile, migration and authored seams](docs/CANDIDATE.md)
+- [Per-tenant OIDC and the SSO-required sign-in gate](docs/TENANT-OIDC.md)
 - [Field guide](https://plutoframework.github.io/pluto-site/docs/cli/reference/)
 - [Pluto ecosystem](https://github.com/plutoframework/pluto#the-ecosystem)
 

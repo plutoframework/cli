@@ -10,12 +10,12 @@ go vet ./...
 # picks its version from cwd and fails there, so mise exec puts the pinned
 # tool bin directories on PATH instead. The internal/cli suite compiles
 # generated applications and takes about 510s on an idle host, so Go's default
-# 10m test timeout is too tight under load. On a loaded host (load average 12+
-# on 4 cores) the whole suite measured about 1500s, and the base commit alone
-# hit the previous 20m timeout. The explicit 30m timeout leaves headroom over
-# that; raise it if the suite grows, or override it per run with
-# PLUTO_TEST_TIMEOUT.
-timeout="${PLUTO_TEST_TIMEOUT:-30m}"
+# 10m test timeout is too tight under load. With the candidate profile
+# environment (sibling sources and a database) the same suite also runs the
+# candidate end-to-end tests and takes about 2250s. The explicit 44m timeout
+# leaves headroom for that run; raise it if the suite grows, or override it
+# per run with PLUTO_TEST_TIMEOUT.
+timeout="${PLUTO_TEST_TIMEOUT:-44m}"
 if command -v mise >/dev/null 2>&1; then
   runner="mise exec --"
 else

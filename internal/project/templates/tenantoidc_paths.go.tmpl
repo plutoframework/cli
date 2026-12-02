@@ -1,0 +1,207 @@
+package paths
+
+import "time"
+
+// Per-tenant OIDC routes. Begin and callback are mounted before tenancy and
+// bypass business idempotency: the authored tenant resolver chooses the tenant
+// and no request field does. The administration routes need the administrator's
+// own browser session (never a bearer or delegated token), a verified
+// membership and the declared permission in the tenant the authored resolver
+// names; the gate inside each operation enforces all three.
+var (
+	TenantOIDCBegin = Endpoint{
+		ID:   "tenant_oidc.begin",
+		Name: "Begin tenant SSO sign-in",
+		Description: "Trusted-Origin POST; the tenant comes from the " +
+			"application's trusted resolver, never from the request. " +
+			"Redirects to the tenant provider with S256 PKCE. Accept " +
+			"application/json returns the authorization URL with 200.",
+		Method:        "POST",
+		Path:          "/auth/sso/begin",
+		SessionOnly:   true,
+		SuccessStatus: 303,
+		Response:      TenantSSOAuthorizationResponse{},
+	}
+	TenantOIDCCallback = Endpoint{
+		ID:   "tenant_oidc.callback",
+		Name: "Complete tenant SSO sign-in",
+		Description: "One-use browser/state/nonce callback under the same " +
+			"trusted tenant; no automatic business grants.",
+		Method:        "GET",
+		Path:          "/auth/sso/callback",
+		SessionOnly:   true,
+		SuccessStatus: 303,
+	}
+	TenantSSOProviderGet = Endpoint{
+		ID:   "tenant_oidc.provider.get",
+		Name: "Read the tenant OIDC provider",
+		Description: "Metadata only; the sealed client secret is never " +
+			"returned.",
+		Method:        "GET",
+		Path:          "/sso/provider",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Providers}},
+		Response:      TenantSSOProviderResponse{},
+		SuccessStatus: 200,
+	}
+	TenantSSOProviderCreate = Endpoint{
+		ID:   "tenant_oidc.provider.create",
+		Name: "Create the tenant OIDC provider",
+		Description: "One provider per tenant. Records an audit event with " +
+			"the authenticated actor.",
+		Method:        "POST",
+		Path:          "/sso/provider",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Providers}},
+		Request:       TenantSSOProviderInput{},
+		Response:      TenantSSOProviderResponse{},
+		SuccessStatus: 201,
+	}
+	TenantSSOProviderUpdate = Endpoint{
+		ID:   "tenant_oidc.provider.update",
+		Name: "Update the tenant OIDC provider",
+		Description: "A new client secret is required whenever the issuer " +
+			"or client ID changes. Records an audit event.",
+		Method:        "PUT",
+		Path:          "/sso/provider",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Providers}},
+		Request:       TenantSSOProviderInput{},
+		Response:      TenantSSOProviderResponse{},
+		SuccessStatus: 200,
+	}
+	TenantSSOProviderRotate = Endpoint{
+		ID:            "tenant_oidc.provider.rotate",
+		Name:          "Rotate the tenant OIDC client secret",
+		Description:   "Seals a new client secret. Records an audit event.",
+		Method:        "POST",
+		Path:          "/sso/provider/rotate-secret",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Providers}},
+		Request:       TenantSSOSecretInput{},
+		Response:      TenantSSOProviderResponse{},
+		SuccessStatus: 200,
+	}
+	TenantSSOProviderDisable = Endpoint{
+		ID:   "tenant_oidc.provider.disable",
+		Name: "Disable the tenant OIDC provider",
+		Description: "Blocks new sign-ins; existing sessions stay. Records " +
+			"an audit event.",
+		Method:        "POST",
+		Path:          "/sso/provider/disable",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Providers}},
+		Response:      TenantSSOProviderResponse{},
+		SuccessStatus: 200,
+	}
+	TenantSSOProviderEnable = Endpoint{
+		ID:            "tenant_oidc.provider.enable",
+		Name:          "Enable the tenant OIDC provider",
+		Description:   "Records an audit event.",
+		Method:        "POST",
+		Path:          "/sso/provider/enable",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Providers}},
+		Response:      TenantSSOProviderResponse{},
+		SuccessStatus: 200,
+	}
+	TenantSSOProviderDelete = Endpoint{
+		ID:   "tenant_oidc.provider.delete",
+		Name: "Delete the tenant OIDC provider",
+		Description: "Refused while SSO is required. Records an audit " +
+			"event.",
+		Method:        "DELETE",
+		Path:          "/sso/provider",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Providers}},
+		Response:      TenantSSOAck{},
+		SuccessStatus: 204,
+	}
+	TenantSSOPolicyGet = Endpoint{
+		ID:            "tenant_oidc.policy.get",
+		Name:          "Read the tenant SSO-required policy",
+		Description:   "A tenant without a policy does not require SSO.",
+		Method:        "GET",
+		Path:          "/sso/policy",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Policy}},
+		Response:      TenantSSOPolicyResponse{},
+		SuccessStatus: 200,
+	}
+	TenantSSOPolicySet = Endpoint{
+		ID:   "tenant_oidc.policy.set",
+		Name: "Set the tenant SSO-required policy",
+		Description: "Requires an enabled provider to turn on. Members of " +
+			"an SSO-required tenant lose password sign-in unless exempt. " +
+			"Records an audit event.",
+		Method:        "PUT",
+		Path:          "/sso/policy",
+		Authenticated: true,
+		SessionOnly:   true,
+		Permission:    {{q .Manifest.Auth.TenantOIDC.Policy}},
+		Request:       TenantSSOPolicyInput{},
+		Response:      TenantSSOPolicyResponse{},
+		SuccessStatus: 200,
+	}
+)
+
+type TenantSSOAck struct{}
+
+type TenantSSOAuthorizationData struct {
+	AuthorizationURL string `json:"authorization_url"`
+}
+
+type TenantSSOAuthorizationResponse struct {
+	Data TenantSSOAuthorizationData `json:"data"`
+}
+
+// TenantSSOProviderInput is the provider configuration. The tenant is never a
+// field: it is the verified tenant of the authenticated administrator.
+type TenantSSOProviderInput struct {
+	Issuer         string   `json:"issuer"`
+	ClientID       string   `json:"client_id"`
+	ClientSecret   string   `json:"client_secret,omitempty"`
+	AllowedDomains []string `json:"allowed_domains"`
+}
+
+type TenantSSOSecretInput struct {
+	ClientSecret string `json:"client_secret"`
+}
+
+type TenantSSOProvider struct {
+	ID              string    `json:"id"`
+	Issuer          string    `json:"issuer"`
+	ClientID        string    `json:"client_id"`
+	AllowedDomains  []string  `json:"allowed_domains"`
+	Disabled        bool      `json:"disabled"`
+	Version         int64     `json:"version"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	SecretRotatedAt time.Time `json:"secret_rotated_at"`
+}
+
+type TenantSSOProviderResponse struct {
+	Data TenantSSOProvider `json:"data"`
+}
+
+type TenantSSOPolicyInput struct {
+	SSORequired bool `json:"sso_required"`
+}
+
+type TenantSSOPolicy struct {
+	SSORequired bool      `json:"sso_required"`
+	Version     int64     `json:"version"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type TenantSSOPolicyResponse struct {
+	Data TenantSSOPolicy `json:"data"`
+}

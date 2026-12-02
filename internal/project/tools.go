@@ -81,6 +81,7 @@ require (
 	files["go.sum"] = []byte(appGoSum)
 	addTelemetryRequirement(files)
 	addOIDCRequirements(m, files)
+	addTenantOIDCEnvironment(m, files)
 
 	if m.Capabilities.Cache == "valkey" {
 		module := string(files["go.mod"])

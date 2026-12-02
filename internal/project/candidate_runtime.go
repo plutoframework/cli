@@ -180,40 +180,7 @@ func NewCandidateRuntime(
 `,
 	)
 
-	if local {
-		source.WriteString(
-			`
-	authentication, err := newCandidateAuthentication(
-		ctx,
-		cfg,
-		pool,
-		memberships,
-		integrations,
-	)
-	if err != nil {
-		return nil, err
-	}
-`,
-		)
-	} else {
-		source.WriteString(
-			`
-	sessions, err := authpostgres.New(pool)
-	if err != nil {
-		return nil, err
-	}
-
-	authentication, err := transport.NewAuthentication(
-		cfg.Auth,
-		sessions,
-		memberships,
-	)
-	if err != nil {
-		return nil, err
-	}
-`,
-		)
-	}
+	writeRuntimeAuthentication(&source, m, local)
 
 	source.WriteString(
 		`
@@ -358,6 +325,10 @@ func NewCandidateRuntime(
 			`	registerCandidateCredentials(router, authentication)
 `,
 		)
+	}
+
+	if local && m.TenantOIDCOn() {
+		writeTenantAdministration(&source)
 	}
 
 	source.WriteString(

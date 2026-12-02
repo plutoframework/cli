@@ -68,6 +68,38 @@ func ProposeRuntimeRoleMigration(
 		return nil, err
 	}
 
+	// The per-tenant OIDC tables proposed in this same change need the same
+	// grants as framework tables already on disk.
+	seen := map[string]bool{}
+	for _, name := range framework {
+		seen[name] = true
+	}
+
+	pending := make([]string, 0, len(taken))
+	for path := range taken {
+		pending = append(pending, path)
+	}
+
+	sort.Strings(pending)
+
+	for _, path := range pending {
+		name := filepath.Base(path)
+		if filepath.Dir(path) != "db/migrations" ||
+			!tenantOIDCProvidersFile.MatchString(name) &&
+				!tenantOIDCPoliciesFile.MatchString(name) {
+			continue
+		}
+
+		for _, match := range frameworkTable.FindAllStringSubmatch(
+			string(taken[path]), -1,
+		) {
+			if !seen[match[1]] {
+				seen[match[1]] = true
+				framework = append(framework, match[1])
+			}
+		}
+	}
+
 	var tables []grantTarget
 
 	for _, table := range m.Tables {

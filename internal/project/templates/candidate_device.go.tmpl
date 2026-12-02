@@ -40,6 +40,20 @@ func newDeviceSessions(base deviceBase) *deviceSessions {
 	return &deviceSessions{deviceBase: base}
 }
 
+{{- if .Manifest.TenantOIDCOn}}
+
+// IssuanceGate exposes the SSO-required gate the base store enforces, so the
+// password service sees the one gate through the overlay.
+func (s *deviceSessions) IssuanceGate() *password.SignInGate {
+	gated, ok := s.deviceBase.(password.GatedStore)
+	if !ok {
+		return nil
+	}
+
+	return gated.IssuanceGate()
+}
+{{- end}}
+
 func (s *deviceSessions) Use(
 	ctx context.Context,
 	digest auth.Digest,

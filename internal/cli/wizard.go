@@ -131,6 +131,7 @@ func decorateWizard(
 			"candidate-rbac-revision",
 			"candidate-core-revision",
 			"candidate-jobs-revision",
+			"candidate-tenant-oidc",
 			"resource-source",
 			"max-attempts",
 			"approval",
@@ -215,6 +216,7 @@ func directWizardFlag(name string) bool {
 		"candidate-rbac-revision",
 		"candidate-core-revision",
 		"candidate-jobs-revision",
+		"candidate-tenant-oidc",
 		"resource-source",
 		"max-attempts",
 		"approval":

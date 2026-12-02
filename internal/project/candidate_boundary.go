@@ -663,7 +663,12 @@ func inspectCandidateBoundaries(
 		}
 
 		if credentialSeam != "" && file.directory == credentialSeam {
-			inspectCandidateCredentialSeam(file, module, emit)
+			inspectCandidateCredentialSeam(
+				file,
+				module,
+				canonical.TenantOIDCOn(),
+				emit,
+			)
 			inspectCandidateFile(file, rules, types, functions, emit)
 
 			continue

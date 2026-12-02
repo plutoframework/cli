@@ -10,6 +10,67 @@ import (
 	"testing"
 )
 
+// fakePasswordGate is the sign-in gate surface of the candidate password
+// module.
+const fakePasswordGate = `package password
+
+type EventType string
+
+type Event struct{}
+
+type EventSink interface{}
+
+type TenantMembership interface{}
+
+type SSOExemption func()
+
+type SignInGate struct{}
+
+type SignInGateConfig struct{}
+
+func NewSignInGate() {}
+
+type GatedStore interface{}
+
+type LifecycleConfig struct{ SignInGate *SignInGate }
+`
+
+// fakeTenantOIDC and fakeTenantOIDCHTTP are the per-tenant surface of the
+// candidate OIDC modules.
+const fakeTenantOIDC = `package oidc
+
+type Config struct{}
+
+type TenantConfig struct{}
+
+func NewTenantService() {}
+
+type TenantAdminConfig struct{}
+
+type TenantAdmin struct{}
+
+func NewTenantAdmin() {}
+
+func (*TenantAdmin) CreateProvider() {}
+
+func (*TenantAdmin) SetSSORequired() {}
+
+type Event struct{}
+
+type EventSink interface{}
+
+func NewAESProtector() {}
+`
+
+const fakeTenantOIDCHTTP = `package oidchttp
+
+type Config struct{}
+
+type TenantConfig struct{}
+
+func NewTenant() {}
+`
+
 // fakeCandidateModule is one module version served by the hermetic proxy.
 type fakeCandidateModule struct {
 	path, version, declared, requires string
@@ -61,6 +122,16 @@ func candidateProxyModules() []fakeCandidateModule {
 		{
 			path:    base + "pluto-auth/methods/password",
 			version: "v0.9.0",
+			files: map[string]string{
+				"password.go": "package password\n\n" +
+					"type AttemptLimiter interface{}\n\n" +
+					"type Sender interface{}\n",
+				"gate.go": fakePasswordGate,
+			},
+		},
+		{
+			path:    base + "pluto-auth/methods/password",
+			version: "v0.8.0",
 			files: map[string]string{"password.go": "package password\n\n" +
 				"type AttemptLimiter interface{}\n\ntype Sender interface{}\n"},
 		},
@@ -69,6 +140,39 @@ func candidateProxyModules() []fakeCandidateModule {
 			version: "v0.9.0",
 			files: map[string]string{
 				"local.go": "package postgres\n\nfunc NewLocal() {}\n",
+				"gate.go":  "package postgres\n\nfunc WithSignInGate() {}\n",
+			},
+		},
+		{
+			path:    base + "pluto-auth/stores/postgres",
+			version: "v0.8.0",
+			files: map[string]string{
+				"local.go": "package postgres\n\nfunc NewLocal() {}\n",
+			},
+		},
+		{
+			path:    base + "pluto-auth/methods/oidc",
+			version: "v0.9.0",
+			files: map[string]string{
+				"oidc.go":          fakeTenantOIDC,
+				"oidchttp/http.go": fakeTenantOIDCHTTP,
+			},
+		},
+		{
+			path:    base + "pluto-auth/methods/oidc",
+			version: "v0.8.0",
+			files: map[string]string{
+				"oidc.go": "package oidc\n\ntype Config struct{}\n",
+				"oidchttp/http.go": "package oidchttp\n\n" +
+					"type Config struct{}\n",
+			},
+		},
+		{
+			path:    base + "pluto-auth/stores/postgres/oidc",
+			version: "v0.9.0",
+			files: map[string]string{
+				"store.go": "package oidcpostgres\n\nfunc New() {}\n\n" +
+					"func NewProviders() {}\n\nfunc NewPolicies() {}\n",
 			},
 		},
 		{path: base + "pluto-rbac", version: "v0.9.0", files: rbac},
@@ -339,5 +443,63 @@ func TestResolveCandidatePinsRejectsMutableRevisions(t *testing.T) {
 
 	if _, err := ResolveCandidatePins(ctx, source); err == nil {
 		t.Fatal("library resolved with both a source and a revision")
+	}
+}
+
+func TestVerifyCandidatePinsTenantOIDC(t *testing.T) {
+	writeCandidateProxy(t)
+
+	ctx := context.Background()
+	oidcModule := "github.com/plutoframework/pluto-auth/methods/oidc"
+	oidcStore := "github.com/plutoframework/pluto-auth/stores/postgres/oidc"
+
+	profile := proxyPinnedProfile()
+	profile.Pins[oidcModule] = "v0.9.0"
+	profile.Pins[oidcStore] = "v0.9.0"
+	profile.TenantOIDC = true
+
+	sums, err := VerifyCandidatePins(ctx, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, module := range []string{oidcModule, oidcStore} {
+		if !strings.Contains(string(sums), module+" v0.9.0 h1:") {
+			t.Fatalf("missing verified checksum of %s:\n%s", module, sums)
+		}
+	}
+
+	// Pins that predate the tenant OIDC and sign-in gate APIs are refused.
+	for name, test := range map[string]struct {
+		module, version string
+	}{
+		"published OIDC modules": {oidcModule, "v0.8.0"},
+		"password without gate": {
+			"github.com/plutoframework/pluto-auth/methods/password", "v0.8.0",
+		},
+		"store without gate option": {
+			"github.com/plutoframework/pluto-auth/stores/postgres", "v0.8.0",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			older := clonePins(profile)
+			older.Pins[test.module] = test.version
+
+			_, err := VerifyCandidatePins(ctx, older)
+			if err == nil ||
+				!strings.Contains(err.Error(), "per-tenant OIDC") {
+				t.Fatalf("got %v, want the tenant API probe to fail", err)
+			}
+		})
+	}
+
+	// Without the declaration the same older pins keep their meaning: only
+	// the candidate API of the other libraries is probed.
+	older := clonePins(profile)
+	older.Pins[oidcModule] = "v0.8.0"
+	older.TenantOIDC = false
+
+	if _, err := VerifyCandidatePins(ctx, older); err != nil {
+		t.Fatalf("older OIDC pins refused without the declaration: %v", err)
 	}
 }

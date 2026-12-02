@@ -50,6 +50,11 @@ func temporary(t *testing.T) string {
 func invoke(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
 
+	if usesLint(args) {
+		lintMu.Lock()
+		defer lintMu.Unlock()
+	}
+
 	var output bytes.Buffer
 
 	command := New(
@@ -62,11 +67,6 @@ func invoke(t *testing.T, dir string, args ...string) (string, error) {
 		},
 	)
 	command.SetArgs(args)
-
-	if usesLint(args) {
-		lintMu.Lock()
-		defer lintMu.Unlock()
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
