@@ -6,9 +6,14 @@ package scopetest
 
 import (
 	"context"
-{{- if .HasStream}}
+{{- if or .HasStream .Manifest.HasDeliveries}}
 	"encoding/json"
+{{- end}}
+{{- if .HasStream}}
 	"time"
+{{- end}}
+{{- if .Manifest.HasDeliveries}}
+	"errors"
 {{- end}}
 
 	"{{.Module}}/internal/scope"
@@ -54,6 +59,58 @@ func (h *Harness) Within(
 func (h *Harness) DB(pool *pgxpool.Pool) scope.DB {
 	return scope.NewDB(pool)
 }
+{{- if .Manifest.HasDeliveries}}
+
+// Queued returns the messages of the named delivery that are queued, running
+// or finished in the test database, oldest first. A rolled-back transaction
+// leaves none. It decodes the stored typed message, so a test asserts what an
+// authored write body asked to send without running a sender:
+//
+//	sent, err := scopetest.Queued[welcome.Message](ctx, pool, "welcome")
+//
+// Delivery is at least once, so assert the queued message and the sender's
+// own behavior separately; the generated handler of each delivery takes a
+// recording send function for the latter.
+func Queued[Message any](
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	delivery string,
+) ([]Message, error) {
+	if pool == nil || delivery == "" {
+		return nil, errors.New("scopetest: pool and delivery are required")
+	}
+
+	rows, err := pool.Query(
+		ctx,
+		"SELECT payload FROM pluto_jobs WHERE kind = $1 "+
+			"ORDER BY created_at, id",
+		"delivery."+delivery,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	defer rows.Close()
+
+	queued := []Message{}
+
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return nil, err
+		}
+
+		var message Message
+		if err := json.Unmarshal(payload, &message); err != nil {
+			return nil, errors.New("scopetest: queued message is invalid")
+		}
+
+		queued = append(queued, message)
+	}
+
+	return queued, rows.Err()
+}
+{{- end}}
 {{if .HasStream}}
 // Peer is the client end of an in-memory stream: Send writes a client message
 // and Receive reads the next server message.

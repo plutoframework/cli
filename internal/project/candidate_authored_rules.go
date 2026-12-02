@@ -42,6 +42,13 @@ func addAuthoredRules(
 
 	rules.dependencies = nil
 	rules.foreignPorts = map[string]map[string]bool{}
+	rules.senders = map[string]string{}
+	rules.messages = map[string]bool{}
+
+	for _, delivery := range m.Deliveries {
+		rules.senders[deliverySendersDir+delivery.Name] = delivery.Name
+		rules.messages[delivery.Name] = true
+	}
 
 	for _, operation := range m.Operations {
 		for _, id := range operation.Ports {
@@ -73,6 +80,7 @@ func addAuthoredRules(
 	bindOwners := []string{scopetestFile}
 	provisionOwners := []string{}
 	machineOwners := []string{}
+	serviceOwners := []string{}
 
 	for _, operation := range m.Operations {
 		if operation.Body != BodyAuthored {
@@ -90,6 +98,8 @@ func addAuthoredRules(
 			provisionOwners = append(provisionOwners, workflow)
 		} else if operation.isMachine() {
 			machineOwners = append(machineOwners, workflow)
+		} else if operation.isIntegration() {
+			serviceOwners = append(serviceOwners, workflow)
 		} else {
 			bindOwners = append(bindOwners, workflow)
 		}
@@ -117,6 +127,10 @@ func addAuthoredRules(
 	rules.managed[scopeFile] = true
 	rules.managed[scopetestFile] = true
 
+	if m.HasDeliveries() {
+		rules.managed[scopeDeliveryFile] = true
+	}
+
 	if m.hasStreams() {
 		addStreamRules(rules, m, scopeNamespace)
 	}
@@ -140,6 +154,18 @@ func addAuthoredRules(
 
 	if len(machineOwners) > 0 {
 		rules.addCapability(scopeNamespace, "BindMachine", machineOwners...)
+	}
+
+	if len(serviceOwners) > 0 {
+		rules.addCapability(scopeNamespace, "BindService", serviceOwners...)
+	}
+
+	if m.HasIntegration() {
+		rules.managed[serviceAccessFile] = true
+	}
+
+	if m.hasWire() {
+		rules.managed[wireTransportFile] = true
 	}
 
 	if m.HasMachine() {
@@ -194,6 +220,7 @@ func addAuthoredRules(
 		"scopeProvision",
 		"scopeSubject",
 		"scopeMachine",
+		"scopeService",
 		"scopeActor",
 		"scopeActorKind",
 		"scopeActorClient",
@@ -207,6 +234,10 @@ func addAuthoredRules(
 
 		if m.hasStreams() {
 			rules.globalPrivate[name][scopeStreamFile] = true
+		}
+
+		if m.HasDeliveries() {
+			rules.globalPrivate[name][scopeDeliveryFile] = true
 		}
 	}
 }
@@ -356,16 +387,24 @@ func (r candidateRules) roleModuleImportAllowed(
 	anyRules := strings.HasPrefix(relative, rolesRulesDir) &&
 		!strings.Contains(strings.TrimPrefix(relative, rolesRulesDir), "/")
 
+	// A delivery's message is plain generated data; the write body builds it
+	// and queues it with scope.Tx.Notify<Name>.
+	message := func() bool {
+		owner, ok := strings.CutPrefix(relative, deliveryMessagesDir)
+
+		return ok && r.messages[owner]
+	}
+
 	switch role.role {
 	case roleRules:
 		return anyRules
 	case roleLogic:
 		return anyRules || own("internal/models/") ||
-			own("internal/ports/") || foreign() || relative == scopeDir ||
-			relative == "internal/domain"
+			own("internal/ports/") || foreign() || message() ||
+			relative == scopeDir || relative == "internal/domain"
 	default:
 		return own(rolesRulesDir) || own("internal/models/") ||
-			own("internal/ports/") || relative == scopeDir ||
+			own("internal/ports/") || message() || relative == scopeDir ||
 			relative == "internal/domain" ||
 			own("internal/storage/queries/")
 	}

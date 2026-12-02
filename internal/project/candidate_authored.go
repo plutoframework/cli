@@ -18,6 +18,9 @@ const (
 	scopetestFile    = scopeDir + "/scopetest/scopetest_gen.go"
 	scopeStreamFile  = scopeDir + "/stream_gen.go"
 
+	// scopeDeliveryFile holds the Tx enqueue of every declared delivery.
+	scopeDeliveryFile = scopeDir + "/delivery_gen.go"
+
 	// tenantIndexFile is the generated enumeration of the tenant root table.
 	tenantIndexFile = "internal/storage/tenantindex/index_gen.go"
 )
@@ -94,6 +97,17 @@ type authoredOp struct {
 	Trust       string
 	TrustOwner  string
 	TrustOutput string
+
+	// Request is the Go type of the request the gate, workflow and body
+	// take: the generated model, or the raw request of a custom wire.
+	Request string
+
+	// Wire marks wire = "custom": the body returns the whole HTTP response.
+	Wire bool
+
+	// Service is the integration principal whose token gates the body, or
+	// empty for a user session.
+	Service string
 }
 
 // tenantJobView carries the declared limits of one tenant job into its
@@ -145,6 +159,15 @@ func authoredView(m Manifest, operation Operation) (authoredOp, error) {
 		Permission: operation.Permission,
 
 		MachineEvent: m.HasMachine() && m.IsAuthEventOperation(operation),
+
+		Request: "models." + operation.Action + "Request",
+		Service: operation.IntegrationName(),
+	}
+
+	if operation.isWire() {
+		view.Wire = true
+		view.Request = "scope.WireRequest"
+		view.Result = "scope.WireResponse"
 	}
 
 	if key := m.pathKey(operation); key != "" && operation.isPathOperation() {
@@ -296,6 +319,10 @@ func candidateAuthoredManaged(m Manifest) (map[string][]byte, error) {
 		scopeFiles[scopeStreamFile] = "candidate_stream_scope.go"
 	}
 
+	if m.HasDeliveries() {
+		scopeFiles[scopeDeliveryFile] = "candidate_scope_delivery.go"
+	}
+
 	for path, name := range scopeFiles {
 		source, err := render(name, data)
 		if err != nil {
@@ -324,7 +351,7 @@ func candidateAuthoredManaged(m Manifest) (map[string][]byte, error) {
 		}
 
 		group.Ops = append(group.Ops, view)
-		group.UsesModels = group.UsesModels || !view.EachTenant
+		group.UsesModels = group.UsesModels || !view.EachTenant && !view.Wire
 
 		for _, port := range view.Ports {
 			group.UsesPorts = group.UsesPorts || port.Alias == ""
@@ -356,6 +383,13 @@ func candidateAuthoredManaged(m Manifest) (map[string][]byte, error) {
 			layout = map[string]string{
 				"_gate_gen.go":     "candidate_machine_gate.go",
 				"_workflow_gen.go": "candidate_machine_workflow.go",
+			}
+		}
+
+		if operation.isIntegration() {
+			layout = map[string]string{
+				"_gate_gen.go":     "candidate_service_gate.go",
+				"_workflow_gen.go": "candidate_service_workflow.go",
 			}
 		}
 

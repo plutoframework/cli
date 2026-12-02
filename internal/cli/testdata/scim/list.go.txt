@@ -1,0 +1,66 @@
+package scim
+
+import (
+	"context"
+	"strconv"
+
+	models "example.test/scimapp/internal/models/scim"
+	rules "example.test/scimapp/internal/rules/scim"
+	"example.test/scimapp/internal/scope"
+)
+
+// ListUsers answers GET /Users with a SCIM ListResponse. The filter
+// `userName eq "x"` narrows it; startIndex and count page it.
+func ListUsers(
+	ctx context.Context,
+	e scope.Execution,
+	p ListUsersPorts,
+	in scope.WireRequest,
+) (scope.WireResponse, error) {
+	userName, ok := rules.ParseFilter(in.Query.Get("filter"))
+	if !ok {
+		return failure(400, "unsupported filter"), nil
+	}
+
+	start, count := int64(1), int64(100)
+
+	if value := in.Query.Get("startIndex"); value != "" {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed < 1 {
+			return failure(400, "invalid startIndex"), nil
+		}
+
+		start = parsed
+	}
+
+	if value := in.Query.Get("count"); value != "" {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed < 0 || parsed > 200 {
+			return failure(400, "invalid count"), nil
+		}
+
+		count = parsed
+	}
+
+	users, total, err := p.Directory.List(ctx, e, models.UserFilter{
+		UserName: userName,
+		Start:    start,
+		Count:    count,
+	})
+	if err != nil {
+		return scope.WireResponse{}, err
+	}
+
+	resources := make([]userBody, 0, len(users))
+	for _, user := range users {
+		resources = append(resources, userResource(user))
+	}
+
+	return respond(200, map[string]any{
+		"schemas":      []string{rules.ListSchema},
+		"totalResults": total,
+		"startIndex":   start,
+		"itemsPerPage": len(resources),
+		"Resources":    resources,
+	}), nil
+}

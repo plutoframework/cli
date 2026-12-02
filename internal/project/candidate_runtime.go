@@ -64,7 +64,8 @@ type CandidateRuntime struct {
 `,
 	)
 
-	source.WriteString(federationField(m) + "}\n" + federationAccessor(m))
+	source.WriteString(federationField(m) + integrationField(m) + "}\n" +
+		federationAccessor(m) + integrationAccessor(m))
 
 	source.WriteString(
 		`
@@ -200,6 +201,8 @@ func NewCandidateRuntime(
 
 	groups := candidateOperationGroups(m.Operations)
 
+	source.WriteString(integrationSetup(m))
+
 	if shared["adapters"] {
 		source.WriteString("\n\tadapters := NewAuthoredAdapters(pool)\n")
 	}
@@ -283,7 +286,7 @@ func NewCandidateRuntime(
 		Features: evaluator,
 		Logger:   logger,
 		Policy:   policy,
-	}
+` + integrationRegistrar(m) + `	}
 `,
 	)
 
@@ -432,6 +435,14 @@ func (r *CandidateRuntime) Worker(
 	}
 
 	writeEachTenantHandlers(&source, m)
+
+	if m.HasDeliveries() {
+		source.WriteString(`
+	if err := bindCandidateDeliveries(handlers); err != nil {
+		return nil, err
+	}
+`)
+	}
 
 	source.WriteString(
 		`

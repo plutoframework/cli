@@ -97,6 +97,12 @@ func addCandidateSourceFlags(
 	}
 }
 
+// pinFunc resolves requested revisions into verified pins and checksums.
+type pinFunc func(
+	context.Context,
+	project.BoundaryProfile,
+) (project.BoundaryProfile, []byte, error)
+
 // pinCandidateProfile resolves requested revisions to exact module versions
 // and verifies every pin before anything is written. It returns the profile
 // to persist and the verified go.sum lines of the pinned modules.

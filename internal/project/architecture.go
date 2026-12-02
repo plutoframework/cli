@@ -578,6 +578,18 @@ func architectureRole(path string) string {
 			"scope",
 		},
 		{
+			"internal/messages",
+			"contract",
+		},
+		{
+			"internal/senders",
+			"infrastructure",
+		},
+		{
+			"internal/delivery",
+			"entry",
+		},
+		{
 			"internal/caching",
 			"data",
 		},

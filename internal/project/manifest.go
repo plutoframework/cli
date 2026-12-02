@@ -30,6 +30,7 @@ type Manifest struct {
 	Development        Development         `toml:"development"`
 	Endpoints          []Endpoint          `toml:"endpoints,omitempty"`
 	Jobs               []Job               `toml:"jobs,omitempty"`
+	Deliveries         []Delivery          `toml:"deliveries,omitempty"`
 	Frontend           *Frontend           `toml:"frontend,omitempty"`
 	Tables             []Table             `toml:"tables,omitempty"`
 	Queries            []QuerySet          `toml:"queries,omitempty"`
@@ -39,6 +40,7 @@ type Manifest struct {
 	Memberships        *Memberships        `toml:"memberships,omitempty"`
 	Lookups            []Lookup            `toml:"lookups,omitempty"`
 	Principals         []Principal         `toml:"principals,omitempty"`
+	Integrations       []Integration       `toml:"integrations,omitempty"`
 	Auth               *AuthSection        `toml:"auth,omitempty"`
 	Migrations         Migrations          `toml:"migrations,omitempty"`
 
@@ -100,6 +102,14 @@ type Endpoint struct {
 	// Machine is the principal of a machine-authenticated operation, copied
 	// from the operation; see manifest_machine.go.
 	Machine string `toml:"-"`
+
+	// Service is the integration principal of an integration-token route,
+	// copied from the operation; see manifest_integration.go.
+	Service string `toml:"-"`
+
+	// Wire is the operation's wire profile, copied from the operation; see
+	// manifest_wire.go.
+	Wire string `toml:"-"`
 }
 
 var (
@@ -488,6 +498,10 @@ func Decode(data []byte) (Manifest, error) {
 	var m Manifest
 
 	if err := strictDecode(data, &m); err != nil {
+		return m, err
+	}
+
+	if err := m.ApplyIntegrationGroups(); err != nil {
 		return m, err
 	}
 

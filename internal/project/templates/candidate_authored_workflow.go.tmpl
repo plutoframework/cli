@@ -11,7 +11,9 @@ import (
 	commonDomain "{{.Module}}/internal/domain"
 {{- end}}
 	logic "{{.Module}}/internal/logic/{{.Group}}"
+{{- if not .Authored.Wire}}
 	models "{{.Module}}/internal/models/{{.Group}}"
+{{- end}}
 {{- if .Authored.MachineEvent}}
 	machineauth "{{.Module}}/internal/ports/machineauth"
 {{- end}}
@@ -34,7 +36,7 @@ import (
 func (operation *{{.Action}}) execute(
 	ctx context.Context,
 	execution *identitygate.Execution,
-	request models.{{.Action}}Request,
+	request {{.Authored.Request}},
 ) ({{.Authored.Returns}}) {
 {{- if .Authored.PagedRequest}}
 	query := request.Values()
@@ -88,7 +90,7 @@ func (operation *{{.Action}}) execute(
 func (operation *{{.Action}}) executeMachine(
 	ctx context.Context,
 	verified machineauth.Verified,
-	request models.{{.Action}}Request,
+	request {{.Authored.Request}},
 ) ({{.Authored.Returns}}) {
 	return logic.{{.Action}}(
 		ctx,

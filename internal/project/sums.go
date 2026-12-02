@@ -1,7 +1,7 @@
 package project
 
-const appGoSum = `github.com/plutoframework/pluto-auth/stores/postgres v0.5.0 h1:kbDvAr0MO9yWzFE3MdsIdAk2CEdtk7CQkJbo9OlLfVk=
-github.com/plutoframework/pluto-auth/stores/postgres v0.5.0/go.mod h1:oT+Le0OZt0W2pwCche3vBokdHlHaNvFjW+XY/ngjF+Q=
+const appGoSum = `github.com/plutoframework/pluto-auth/stores/postgres v0.5.1-0.20261129064153-a6336774984b h1:ytXtOSGrHyx3o3yc8AEPpAX7CPJ9Ju1G/gi8QfjGn1I=
+github.com/plutoframework/pluto-auth/stores/postgres v0.5.1-0.20261129064153-a6336774984b/go.mod h1:w/M+oSaf9u6BwZ/EjYZ03GmGD0KeJf4VtT2+ymQAsGs=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
@@ -15,10 +15,10 @@ github.com/jackc/pgx/v5 v5.11.0 h1:IzBBtyK9AHqf98cctWFifYSci2hgQR/cd56wB4p+ogg=
 github.com/jackc/pgx/v5 v5.11.0/go.mod h1:mal1tBGAFfLHvZzaYh77YS/eC6IX9OWbRV1QIIM0Jn4=
 github.com/jackc/puddle/v2 v2.2.2 h1:PR8nw+E/1w0GLuRFSmiioY6UooMp6KJv0/61nB7icHo=
 github.com/jackc/puddle/v2 v2.2.2/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=
-github.com/plutoframework/pluto-auth v0.4.0 h1:yTY5ejF1AJi0rn2SLtKg25MlA68KxgzE+nqFUfXygAg=
-github.com/plutoframework/pluto-auth v0.4.0/go.mod h1:HQZU04XbBCfkfALpO4twiunihATxfNdH7jIrzpBAyDA=
-github.com/plutoframework/pluto-auth/methods/password v0.4.0 h1:tQ/LCHmnE6/XHSDXV/TObQNHAQevcgpLvFUE6ncm674=
-github.com/plutoframework/pluto-auth/methods/password v0.4.0/go.mod h1:eqRcl5kkKiLlAS17EjvpevZRIlJwcb8H4/UTIjuRyZo=
+github.com/plutoframework/pluto-auth v0.4.1-0.20261129064153-a6336774984b h1:UcNoE2RPqQ+cqyTBe6fFTishm9/cv26V09n6Z5yPqLk=
+github.com/plutoframework/pluto-auth v0.4.1-0.20261129064153-a6336774984b/go.mod h1:HQZU04XbBCfkfALpO4twiunihATxfNdH7jIrzpBAyDA=
+github.com/plutoframework/pluto-auth/methods/password v0.4.1-0.20261129064153-a6336774984b h1:SmYpjL/HL9Trgw0DLJCWjONiPlca05ljIjUHjqWHCqs=
+github.com/plutoframework/pluto-auth/methods/password v0.4.1-0.20261129064153-a6336774984b/go.mod h1:eqRcl5kkKiLlAS17EjvpevZRIlJwcb8H4/UTIjuRyZo=
 github.com/plutoframework/pluto-core v0.1.2 h1:CKh+vu9jxd3o4A4hWPujffNepoK5mhe957HcRTEx4Dc=
 github.com/plutoframework/pluto-core v0.1.2/go.mod h1:aU+OaFQxGmjf3simyHEJHxOZ/ja2dNnC5xyISaGkgVQ=
 github.com/plutoframework/pluto-core/stores/postgres v0.1.0 h1:qCTcfxBCutg+m/JC2c7FqeD6vEejLBSCEPsaqqSwH4Y=

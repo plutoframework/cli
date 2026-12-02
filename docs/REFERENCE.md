@@ -37,7 +37,10 @@ managed files (see [CANDIDATE.md](CANDIDATE.md#regenerating-managed-files)).
 
 The candidate profile (explicit boundary profile, `pluto migrate`, authored
 seams, memberships, system and cross-group transaction seams) is documented in
-[CANDIDATE.md](CANDIDATE.md).
+[CANDIDATE.md](CANDIDATE.md). Tenant-scoped integration-token principals
+(`[[integrations]]`, `auth = "integration:<name>"`) and the per-operation custom
+wire profile (`wire = "custom"`) are documented in
+[INTEGRATIONS.md](INTEGRATIONS.md).
 
 ## Interactive terminal wizard
 
@@ -611,7 +614,8 @@ proper HTTPS origin, SPA routing/CSP and the backend's required integrations.
 
 Generated checks enforce feature import boundaries, a single transport, no browser
 credential storage, 80-column formatting preference and <=1,000-line source files.
-The machine-owned package-lock.json resolution graph is the sole text exception.
+The machine-owned package-lock.json resolution graph and the single-file
+pluto.toml contract are the only text exceptions.
 Dependencies, builds, local keys and binary resources are excluded from source
 limits. Go checks target cmd/internal so npm-bundled Go files are never executed.
 `pluto fmt` and `pluto vet` include the configured frontend after installation.

@@ -51,6 +51,9 @@ func inspectPrimitiveBoundaries(
 		Jobs []struct {
 			Operation string `toml:"operation"`
 		} `toml:"jobs"`
+		Deliveries []struct {
+			Name string `toml:"name"`
+		} `toml:"deliveries"`
 	}
 
 	_ = toml.Unmarshal(manifest, &declaration)
@@ -64,6 +67,15 @@ func inspectPrimitiveBoundaries(
 			tenantJobFiles["internal/operations/"+operation.Group+"/"+
 				lowerAction(operation.Action)+"_gate_gen.go"] = true
 		}
+	}
+
+	if len(declaration.Deliveries) > 0 {
+		tenantJobFiles[deliveryWiringFile] = true
+		tenantJobFiles[scopeDeliveryFile] = true
+	}
+
+	for _, delivery := range declaration.Deliveries {
+		tenantJobFiles[deliveryHandlerFile(delivery.Name)] = true
 	}
 
 	set := token.NewFileSet()

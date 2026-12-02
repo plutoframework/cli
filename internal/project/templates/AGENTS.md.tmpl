@@ -81,6 +81,28 @@ Authored seams (candidate): declare, then write only authored role files.
   `<PREFIX>JOB_<GROUP>_<ACTION>_CREDENTIAL` for the worker.
 - `scope.Tx.Enqueue(ctx, kind, payload)` inserts a declared `[[jobs]]` kind in
   the open transaction; tenant and attempts come from the declaration.
+- Outbound messages (email, SMS): declare `[[deliveries]]` with `name`,
+  `message` (a `[[models]]` id), a finite `max_attempts` (1..100) and optional
+  `settings`. A write body queues it in its open transaction with
+  `tx.Notify<Name>(ctx, messages.Message{...})`: the tenant is the
+  transaction's, never an argument, and a rolled-back write leaves no job.
+  The sender is `internal/senders/<name>/sender.go`, `func Send(ctx, settings,
+  attempt, message) error`, created once and yours. It may import `net/smtp`,
+  an HTTP client or a provider SDK, and nothing else: not models, ports, logic,
+  rules, adapters, scope, storage, a database client, `os` or any Pluto module
+  (ARCH614). Rules, logic and adapters still cannot import `net` or `os`
+  (ARCH610). Settings arrive in `settings` from
+  `<PREFIX>DELIVERY_<NAME>_<SETTING>`, read by generated worker wiring; never
+  read the environment in the sender. Delivery is at least once, never exactly
+  once: failures retry up to `max_attempts`, and `attempt.Key` is the same on
+  every attempt, so pass it to the provider as its idempotency key. Return
+  `senders.Permanent(err)` to stop retrying. Never log a message or a
+  transport error. Messages are stored in plaintext in `pluto_jobs` until
+  pruned in this phase: put no password, code or token in one (sealing secret
+  fields is deferred), and prune finished `delivery.*` rows to your retention
+  policy. Tests: assert queued messages with `scopetest.Queued[M](ctx, pool,
+  "<name>")` and drive `delivery/<name>.NewHandler(recorder)` through a
+  `jobs.Worker` with an in-memory store for retries.
 - Authentication events: `[auth.events] operation = "<group>.<Action>"` names
   an authored write (input model exactly `event:string`, no response, no
   endpoint/job/agent; every `[[roles]]` must hold its permission). Generated
@@ -96,6 +118,24 @@ Authored seams (candidate): declare, then write only authored role files.
   `feature_client_visible = true`). Entries inherit it; the flag is default-off,
   checked by the generated route gate before the handler and gate run (403
   `feature_disabled`), and never grants authorization. Not on `[[endpoints]]`.
+{{- if .HasIntegration}}
+- Integration tokens (SCIM clients, provisioning webhooks): `[[integrations]]`
+  maps a tenant-scoped service principal to one declared role. Mark routes with
+  `groups = [...]` on the integration or `auth = "integration:<name>"` on an
+  operation. Only a live token of that principal and the tenant it was issued
+  for runs the route; cookies and user bearer tokens are rejected. Authority is
+  exactly the mapped role. The body gets a scope.Execution whose subject is the
+  token id; never accept a tenant or actor from the request. Issue and revoke
+  tokens from operator code with `runtime.Integrations()`; the token table is
+  migration `091_integration_tokens.sql`.
+{{- end}}
+{{- if .HasWire}}
+- Custom wire profile: `wire = "custom"` hands the whole HTTP response to the
+  body, `func(ctx, scope.Execution, Ports, scope.WireRequest)
+  (scope.WireResponse, error)`. Status, Content-Type and bytes are written as
+  returned, with no envelope; author protocol errors as responses. Gates still
+  run before the body, so it never sees an unauthorized request.
+{{- end}}
 {{- if .HasMachine}}
 - Machine identity (gateways, agents): `[[principals]]` kind = "machine" binds a
   table; `scope = "enroll"` is the generated public enrollment (single-use

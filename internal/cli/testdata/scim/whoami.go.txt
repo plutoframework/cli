@@ -1,0 +1,19 @@
+package scimaudit
+
+import (
+	"context"
+
+	models "example.test/scimapp/internal/models/scimaudit"
+	"example.test/scimapp/internal/scope"
+)
+
+// Whoami answers with the tenant the verified token is bound to. The tenant
+// comes from the execution, never from the request.
+func Whoami(
+	_ context.Context,
+	e scope.Execution,
+	_ WhoamiPorts,
+	_ models.WhoamiRequest,
+) (models.Identity, error) {
+	return models.Identity{Tenant: e.Tenant().String()}, nil
+}

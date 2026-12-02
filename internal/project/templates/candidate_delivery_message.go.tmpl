@@ -1,0 +1,26 @@
+// Package {{.Delivery.Name}} is the typed message of the {{.Delivery.Name}}
+// delivery, derived from its declared message model. It is plain data: the
+// authored write body builds a Message and queues it with
+// scope.Tx.Notify{{.Delivery.GoName}}, and the authored sender receives the
+// decoded Message. Do not put secrets in it: this phase stores the message in
+// plaintext in the job row until the delivery has been pruned.
+package {{.Delivery.Name}}
+
+{{- if or .Delivery.JSON .Delivery.Time}}
+
+import (
+{{- if .Delivery.JSON}}
+	"encoding/json"
+{{- end}}
+{{- if .Delivery.Time}}
+	"time"
+{{- end}}
+)
+{{- end}}
+
+// Message is the typed payload of one {{.Delivery.Name}} delivery.
+type Message struct {
+{{- range .Delivery.Fields}}
+	{{.GoName}} {{.GoType}} `json:"{{.Name}}"`
+{{- end}}
+}

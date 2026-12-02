@@ -1,0 +1,46 @@
+package scim
+
+import "strings"
+
+// ContentType is the SCIM media type every response carries.
+const ContentType = "application/scim+json"
+
+// UserSchema and ListSchema are the SCIM 2.0 schema URNs of the bodies.
+const (
+	UserSchema  = "urn:ietf:params:scim:schemas:core:2.0:User"
+	ListSchema  = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+	ErrorSchema = "urn:ietf:params:scim:api:messages:2.0:Error"
+	PatchSchema = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+)
+
+// ParseFilter reads the one filter the directory supports,
+// `userName eq "value"`. An empty filter selects every user. ok is false for
+// any other expression.
+func ParseFilter(filter string) (userName string, ok bool) {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return "", true
+	}
+
+	attribute, rest, found := strings.Cut(filter, " ")
+	if !found || !strings.EqualFold(attribute, "userName") {
+		return "", false
+	}
+
+	operator, value, found := strings.Cut(strings.TrimSpace(rest), " ")
+	if !found || !strings.EqualFold(operator, "eq") {
+		return "", false
+	}
+
+	value = strings.TrimSpace(value)
+	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
+		return "", false
+	}
+
+	return value[1 : len(value)-1], true
+}
+
+// ValidUserName reports an acceptable userName.
+func ValidUserName(name string) bool {
+	return name != "" && len(name) <= 128
+}

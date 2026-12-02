@@ -30,7 +30,7 @@ var pathName = regexp.MustCompile(`^[a-z][a-zA-Z0-9]*$`)
 // machine, stream or per-tenant.
 func (o Operation) isPathOperation() bool {
 	return o.Body == BodyAuthored && o.Scope == "" && !o.isMachine() &&
-		!o.isStream()
+		!o.isStream() && !o.isWire() && !o.isIntegration()
 }
 
 func (o Operation) validatePath() error {

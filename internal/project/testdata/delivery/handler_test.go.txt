@@ -1,0 +1,321 @@
+package welcome_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	jobs "github.com/plutoframework/pluto-jobs"
+
+	delivery "example.test/delivapp/internal/delivery/welcome"
+	messages "example.test/delivapp/internal/messages/welcome"
+	senders "example.test/delivapp/internal/senders/welcome"
+)
+
+// memoryStore is a single-job jobs.Store with the settlement semantics of the
+// durable store: a retry makes the job claimable again and a failure is final.
+type memoryStore struct {
+	mutex   sync.Mutex
+	job     jobs.Job
+	pending bool
+	state   string
+	code    jobs.Code
+}
+
+func newMemoryStore(request jobs.Request) *memoryStore {
+	return &memoryStore{
+		job:     jobs.Job{Request: request},
+		pending: true,
+		state:   "pending",
+	}
+}
+
+func (s *memoryStore) Claim(
+	context.Context,
+	time.Duration,
+) (jobs.Claim, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	if !s.pending {
+		return jobs.Claim{}, jobs.ErrNoJob
+	}
+
+	s.pending = false
+	s.state = "running"
+	s.job.Attempt++
+
+	return jobs.Claim{Job: s.job, Token: "claim"}, nil
+}
+
+func (s *memoryStore) Ack(context.Context, jobs.Claim) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.state = "succeeded"
+
+	return nil
+}
+
+func (s *memoryStore) Retry(
+	_ context.Context,
+	_ jobs.Claim,
+	_ time.Duration,
+	code jobs.Code,
+) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.pending = true
+	s.state = "pending"
+	s.code = code
+
+	return nil
+}
+
+func (s *memoryStore) Fail(
+	_ context.Context,
+	_ jobs.Claim,
+	code jobs.Code,
+) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.state = "failed"
+	s.code = code
+
+	return nil
+}
+
+func (s *memoryStore) snapshot() (string, jobs.Code) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	return s.state, s.code
+}
+
+// recorder is the send function a test binds instead of the authored sender.
+type recorder struct {
+	mutex    sync.Mutex
+	attempts []senders.Attempt
+	messages []messages.Message
+	outcomes []error
+}
+
+func (r *recorder) send(
+	_ context.Context,
+	attempt senders.Attempt,
+	message messages.Message,
+) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	r.attempts = append(r.attempts, attempt)
+	r.messages = append(r.messages, message)
+
+	if len(r.outcomes) == 0 {
+		return nil
+	}
+
+	outcome := r.outcomes[0]
+	if len(r.outcomes) > 1 {
+		r.outcomes = r.outcomes[1:]
+	}
+
+	return outcome
+}
+
+func (r *recorder) count() int {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	return len(r.attempts)
+}
+
+func request(t *testing.T, attempts int) jobs.Request {
+	t.Helper()
+
+	tenant := "org-a"
+
+	built, err := jobs.NewRequest(
+		delivery.Kind,
+		messages.Message{Recipient: "a@example.test", Name: "Ada"},
+		jobs.Options{TenantID: &tenant, MaxAttempts: attempts},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return built
+}
+
+// run delivers the job with the real jobs.Worker until it settles.
+func run(t *testing.T, store *memoryStore, send delivery.Send) {
+	t.Helper()
+
+	handler, err := delivery.NewHandler(send)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config := jobs.DefaultConfig()
+	config.Concurrency = 1
+	config.PollInterval = time.Millisecond
+	config.RetryBase = time.Millisecond
+	config.RetryMax = 2 * time.Millisecond
+	config.HandlerTimeout = time.Second
+	config.StoreTimeout = time.Second
+	config.LeaseDuration = 5 * time.Second
+
+	worker, err := jobs.NewWorker(
+		store,
+		map[jobs.Kind]jobs.Handler{delivery.Kind: handler},
+		config,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		_ = worker.Run(ctx)
+	}()
+
+	deadline := time.After(10 * time.Second)
+
+	for {
+		state, _ := store.snapshot()
+		if state == "succeeded" || state == "failed" {
+			break
+		}
+
+		select {
+		case <-deadline:
+			cancel()
+			t.Fatal("delivery did not settle")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// A settled job stays settled: give a stray retry time to show itself.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+}
+
+// A failed send is retried up to max_attempts and then stops, with the same
+// idempotency key on every attempt.
+func TestFailedSendRetriesToBudgetWithOneKey(t *testing.T) {
+	built := request(t, delivery.MaxAttempts)
+	store := newMemoryStore(built)
+	failing := &recorder{outcomes: []error{errors.New("smtp down")}}
+
+	run(t, store, failing.send)
+
+	if failing.count() != delivery.MaxAttempts {
+		t.Fatalf("sends = %d, want %d", failing.count(), delivery.MaxAttempts)
+	}
+
+	for index, attempt := range failing.attempts {
+		if attempt.Key != built.ID {
+			t.Fatalf("attempt %d key %q, want %q", index, attempt.Key, built.ID)
+		}
+
+		if attempt.Number != index+1 ||
+			attempt.MaxAttempts != delivery.MaxAttempts {
+			t.Fatalf("attempt %d numbering: %+v", index, attempt)
+		}
+
+		if failing.messages[index].Recipient != "a@example.test" ||
+			failing.messages[index].Name != "Ada" {
+			t.Fatalf("decoded message: %+v", failing.messages[index])
+		}
+	}
+
+	if state, code := store.snapshot(); state != "failed" ||
+		code != jobs.CodeHandler {
+		t.Fatalf("settled as %s/%s, want failed/handler_error", state, code)
+	}
+}
+
+func TestRecoveredSendStopsRetrying(t *testing.T) {
+	built := request(t, delivery.MaxAttempts)
+	store := newMemoryStore(built)
+	flaky := &recorder{outcomes: []error{
+		errors.New("smtp down"), errors.New("smtp down"), nil,
+	}}
+
+	run(t, store, flaky.send)
+
+	if flaky.count() != 3 {
+		t.Fatalf("sends = %d, want 3", flaky.count())
+	}
+
+	for _, attempt := range flaky.attempts {
+		if attempt.Key != built.ID {
+			t.Fatalf("key changed between attempts: %q", attempt.Key)
+		}
+	}
+
+	if state, _ := store.snapshot(); state != "succeeded" {
+		t.Fatalf("settled as %s, want succeeded", state)
+	}
+}
+
+func TestPermanentFailureIsNotRetried(t *testing.T) {
+	store := newMemoryStore(request(t, delivery.MaxAttempts))
+	rejected := &recorder{outcomes: []error{
+		senders.Permanent(errors.New("mailbox does not exist")),
+	}}
+
+	run(t, store, rejected.send)
+
+	if rejected.count() != 1 {
+		t.Fatalf("sends = %d, want 1", rejected.count())
+	}
+
+	if state, code := store.snapshot(); state != "failed" ||
+		code != jobs.CodePermanent {
+		t.Fatalf("settled as %s/%s, want failed/permanent", state, code)
+	}
+}
+
+// A stored job that carries another budget or a foreign payload never reaches
+// the sender.
+func TestForgedDeliveriesNeverReachTheSender(t *testing.T) {
+	forged := request(t, delivery.MaxAttempts+1)
+
+	wrongPayload, err := jobs.NewRequest(
+		delivery.Kind,
+		map[string]string{"recipient": "a@example.test", "unknown": "x"},
+		jobs.Options{MaxAttempts: delivery.MaxAttempts},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, built := range map[string]jobs.Request{
+		"budget":  forged,
+		"payload": wrongPayload,
+	} {
+		store := newMemoryStore(built)
+		recording := &recorder{}
+
+		run(t, store, recording.send)
+
+		if recording.count() != 0 {
+			t.Fatalf("%s: forged job reached the sender", name)
+		}
+
+		if state, code := store.snapshot(); state != "failed" ||
+			code != jobs.CodePermanent {
+			t.Fatalf("%s: settled as %s/%s", name, state, code)
+		}
+	}
+}

@@ -1,0 +1,94 @@
+package app
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	jobs "github.com/plutoframework/pluto-jobs"
+
+	"example.test/delivapp/internal/config"
+	messages "example.test/delivapp/internal/messages/welcome"
+	senders "example.test/delivapp/internal/senders/welcome"
+)
+
+func welcomeJob(t *testing.T) jobs.Job {
+	t.Helper()
+
+	tenant := "org-a"
+
+	request, err := jobs.NewRequest(
+		jobs.Kind("delivery.welcome"),
+		messages.Message{Recipient: "ada@example.test", Name: "Ada"},
+		jobs.Options{TenantID: &tenant, MaxAttempts: 4},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return jobs.Job{Request: request, Attempt: 2}
+}
+
+// Generated wiring reads the transport settings from the environment and
+// hands them, with the decoded typed message, to the authored sender.
+func TestWorkerCallsTheSenderWithTheDecodedMessage(t *testing.T) {
+	senders.Reset()
+	t.Setenv(config.Prefix+"DELIVERY_WELCOME_SMTP_ADDR", "mail.example.test:25")
+	t.Setenv(config.Prefix+"DELIVERY_WELCOME_FROM", "noreply@example.test")
+
+	handlers := map[jobs.Kind]jobs.Handler{}
+	if err := bindCandidateDeliveries(handlers); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, ok := handlers["delivery.welcome"]
+	if !ok {
+		t.Fatal("the delivery handler is not registered")
+	}
+
+	job := welcomeJob(t)
+	if err := handler(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := senders.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("sender calls = %d, want 1", len(calls))
+	}
+
+	call := calls[0]
+	if call.Message.Recipient != "ada@example.test" ||
+		call.Message.Name != "Ada" {
+		t.Fatalf("decoded message: %+v", call.Message)
+	}
+
+	if call.Settings.SmtpAddr != "mail.example.test:25" ||
+		call.Settings.From != "noreply@example.test" {
+		t.Fatalf("settings: %+v", call.Settings)
+	}
+
+	if call.Attempt.Key != job.ID || call.Attempt.Number != 2 ||
+		call.Attempt.MaxAttempts != 4 {
+		t.Fatalf("attempt: %+v", call.Attempt)
+	}
+}
+
+// A missing setting fails worker construction and names the variable, never a
+// value.
+func TestWorkerRefusesMissingTransportSettings(t *testing.T) {
+	t.Setenv(config.Prefix+"DELIVERY_WELCOME_SMTP_ADDR", "mail.example.test:25")
+	t.Setenv(config.Prefix+"DELIVERY_WELCOME_FROM", "")
+
+	handlers := map[jobs.Kind]jobs.Handler{}
+
+	err := bindCandidateDeliveries(handlers)
+	if err == nil ||
+		!strings.Contains(err.Error(), config.Prefix+"DELIVERY_WELCOME_FROM") ||
+		strings.Contains(err.Error(), "mail.example.test") {
+		t.Fatalf("missing setting: %v", err)
+	}
+
+	if len(handlers) != 0 {
+		t.Fatal("a handler was registered without its settings")
+	}
+}

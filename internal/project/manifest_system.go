@@ -118,7 +118,7 @@ func (d templateData) HasProvision() bool {
 // from the seam generator: authored bodies and generated system lookups.
 func (o Operation) usesSeamWire() bool {
 	return (o.Body == BodyAuthored || o.Body == BodySystem) &&
-		o.Scope != ScopeEachTenant
+		o.Scope != ScopeEachTenant && !o.isWire()
 }
 
 // outsideContracts reports operations that have no resource behavior

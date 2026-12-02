@@ -22,6 +22,7 @@ type operationBlueprint struct {
 	Effects            []project.EffectContract    `toml:"effects"`
 	Endpoints          []project.Endpoint          `toml:"endpoints"`
 	Jobs               []project.Job               `toml:"jobs"`
+	Deliveries         []project.Delivery          `toml:"deliveries"`
 	Agents             []project.Agent             `toml:"agents"`
 	Tables             []project.Table             `toml:"tables"`
 	Queries            []project.QuerySet          `toml:"queries"`
@@ -31,6 +32,7 @@ type operationBlueprint struct {
 	Memberships        *project.Memberships        `toml:"memberships"`
 	Lookups            []project.Lookup            `toml:"lookups"`
 	Principals         []project.Principal         `toml:"principals"`
+	Integrations       []project.Integration       `toml:"integrations"`
 	Auth               *project.AuthSection        `toml:"auth"`
 	Database           *blueprintDatabase          `toml:"database"`
 }
@@ -92,6 +94,8 @@ func readOperationBlueprint(path string) (operationBlueprint, error) {
 	)+len(
 		blueprint.Jobs,
 	)+len(
+		blueprint.Deliveries,
+	)+len(
 		blueprint.Agents,
 	)+len(
 		blueprint.Tables,
@@ -105,6 +109,8 @@ func readOperationBlueprint(path string) (operationBlueprint, error) {
 		blueprint.Lookups,
 	)+len(
 		blueprint.Principals,
+	)+len(
+		blueprint.Integrations,
 	) == 0 && blueprint.Authored == nil && blueprint.Memberships == nil &&
 		blueprint.Auth == nil && blueprint.Database == nil {
 		return blueprint, fmt.Errorf(
@@ -182,6 +188,9 @@ func addBlueprintCommand(options Options) *cobra.Command {
 				append([]project.Job(nil), manifest.Jobs...),
 				blueprint.Jobs...)
 
+			manifest.Deliveries = append(
+				append([]project.Delivery(nil), manifest.Deliveries...),
+				blueprint.Deliveries...)
 			manifest.Agents = append(
 				append([]project.Agent(nil), manifest.Agents...),
 				blueprint.Agents...)
@@ -203,6 +212,13 @@ func addBlueprintCommand(options Options) *cobra.Command {
 			manifest.Principals = append(
 				append([]project.Principal(nil), manifest.Principals...),
 				blueprint.Principals...)
+			manifest.Integrations = append(
+				append([]project.Integration(nil), manifest.Integrations...),
+				blueprint.Integrations...)
+
+			if err := manifest.ApplyIntegrationGroups(); err != nil {
+				return err
+			}
 
 			if blueprint.Authored != nil {
 				if manifest.Authored != nil {
@@ -281,6 +297,19 @@ func addBlueprintCommand(options Options) *cobra.Command {
 
 			for _, job := range blueprint.Jobs {
 				if err := merge(project.JobFiles(manifest, job)); err != nil {
+					return err
+				}
+			}
+
+			if len(blueprint.Deliveries) > 0 {
+				names := []string{}
+				for _, delivery := range blueprint.Deliveries {
+					names = append(names, delivery.Name)
+				}
+
+				if err := merge(
+					project.DeliverySenderStubs(manifest, names...),
+				); err != nil {
 					return err
 				}
 			}

@@ -365,3 +365,58 @@ func TestCandidatePinsAllowOnlyUnimportedPruning(t *testing.T) {
 		t.Fatalf("missing identity pin accepted: %v", got)
 	}
 }
+
+func TestRepinSelectionRequiresPinnedLibrariesOnCandidate(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	current := BoundaryProfile{
+		Mode: "candidate",
+		Pins: map[string]string{
+			"github.com/plutoframework/pluto-core":                 "v0.4.1",
+			"github.com/plutoframework/pluto-core/stores/postgres": "v0.1.1",
+		},
+		AuthSource: "/src/pluto-auth",
+	}
+
+	selected, err := RepinSelection(
+		current,
+		BoundaryProfile{CoreRevision: commit},
+	)
+	if err != nil || selected.CoreRevision != commit ||
+		selected.AuthRevision != "" {
+		t.Fatalf("core re-pin rejected: %v %+v", err, selected)
+	}
+
+	for name, test := range map[string]struct {
+		current, requested BoundaryProfile
+		want               string
+	}{
+		"published": {
+			BoundaryProfile{Mode: "published"},
+			BoundaryProfile{CoreRevision: commit},
+			"candidate profile",
+		},
+		"local source": {
+			current,
+			BoundaryProfile{AuthRevision: commit},
+			"local source",
+		},
+		"unpinned": {
+			current,
+			BoundaryProfile{JobsRevision: commit},
+			"no pins",
+		},
+		"source flag": {
+			current,
+			BoundaryProfile{CoreRevision: commit, CoreSource: "/x"},
+			"revisions only",
+		},
+		"nothing": {current, BoundaryProfile{}, "at least one"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := RepinSelection(test.current, test.requested)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("want %q, got %v", test.want, err)
+			}
+		})
+	}
+}

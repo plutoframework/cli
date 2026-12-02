@@ -117,6 +117,15 @@ func candidateManaged(m Manifest) (map[string][]byte, error) {
 		files[path] = source
 	}
 
+	delivery, err := candidateDeliveryManaged(m)
+	if err != nil {
+		return nil, err
+	}
+
+	for path, source := range delivery {
+		files[path] = source
+	}
+
 	system, err := candidateSystemManaged(m)
 	if err != nil {
 		return nil, err
@@ -132,6 +141,15 @@ func candidateManaged(m Manifest) (map[string][]byte, error) {
 	}
 
 	for path, source := range machine {
+		files[path] = source
+	}
+
+	service, err := candidateServiceManaged(m)
+	if err != nil {
+		return nil, err
+	}
+
+	for path, source := range service {
 		files[path] = source
 	}
 
@@ -221,6 +239,9 @@ func candidateManaged(m Manifest) (map[string][]byte, error) {
 		if system, ok := m.Operation(entry.Operation); ok &&
 			system.Scope != "" {
 			source, err = systemHandler(m, system)
+		} else if authored, ok := m.Operation(entry.Operation); ok &&
+			authored.isWire() {
+			source, err = wireHandler(m, authored, entry)
 		} else if authored, ok := m.Operation(entry.Operation); ok &&
 			authored.isStream() && authored.isMachine() {
 			source, err = machineStreamHandler(m, authored, entry)

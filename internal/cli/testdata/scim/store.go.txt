@@ -1,0 +1,140 @@
+package scim
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"sync"
+
+	models "example.test/scimapp/internal/models/scim"
+	"example.test/scimapp/internal/scope"
+)
+
+// Store is the authored directory adapter. It keeps users in memory per
+// tenant, which is all this example needs; a real directory would use a
+// tenant table behind row-level security and scope.DB. The tenant always
+// comes from the verified execution, never from the request.
+type Store struct {
+	db    scope.DB
+	mu    sync.Mutex
+	next  int64
+	users map[string]map[string]models.User
+}
+
+func NewStore(db scope.DB) *Store {
+	return &Store{db: db, users: map[string]map[string]models.User{}}
+}
+
+func (s *Store) tenantUsers(e scope.Execution) map[string]models.User {
+	key := e.Tenant().String()
+	if s.users[key] == nil {
+		s.users[key] = map[string]models.User{}
+	}
+
+	return s.users[key]
+}
+
+func (s *Store) List(
+	_ context.Context,
+	e scope.Execution,
+	filter models.UserFilter,
+) ([]models.User, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	matched := []models.User{}
+
+	for _, user := range s.tenantUsers(e) {
+		if filter.UserName == "" || user.UserName == filter.UserName {
+			matched = append(matched, user)
+		}
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].UserName < matched[j].UserName
+	})
+
+	total := int64(len(matched))
+	from := filter.Start - 1
+
+	if from > total {
+		from = total
+	}
+
+	to := from + filter.Count
+	if to > total {
+		to = total
+	}
+
+	return matched[from:to], total, nil
+}
+
+func (s *Store) Get(
+	_ context.Context,
+	e scope.Execution,
+	in models.UserID,
+) (models.User, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	user, found := s.tenantUsers(e)[in.ID]
+
+	return user, found, nil
+}
+
+func (s *Store) Create(
+	_ context.Context,
+	e scope.Execution,
+	in models.NewUser,
+) (models.User, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	users := s.tenantUsers(e)
+
+	for _, user := range users {
+		if user.UserName == in.UserName {
+			return models.User{}, false, nil
+		}
+	}
+
+	s.next++
+
+	user := models.User{
+		ID:          "u" + strconv.FormatInt(s.next, 10),
+		UserName:    in.UserName,
+		DisplayName: in.DisplayName,
+		Active:      in.Active,
+	}
+	users[user.ID] = user
+
+	return user, true, nil
+}
+
+func (s *Store) Patch(
+	_ context.Context,
+	e scope.Execution,
+	in models.UserPatch,
+) (models.User, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	users := s.tenantUsers(e)
+
+	user, found := users[in.ID]
+	if !found {
+		return models.User{}, false, nil
+	}
+
+	if in.SetDisplayName {
+		user.DisplayName = in.DisplayName
+	}
+
+	if in.SetActive {
+		user.Active = in.Active
+	}
+
+	users[user.ID] = user
+
+	return user, true, nil
+}

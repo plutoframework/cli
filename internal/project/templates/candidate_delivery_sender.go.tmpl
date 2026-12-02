@@ -1,0 +1,37 @@
+package {{.Delivery.Name}}
+
+import (
+	"context"
+	"errors"
+
+	messages "{{.Module}}/internal/messages/{{.Delivery.Name}}"
+)
+
+// Send transmits one {{.Delivery.Name}} message. Pluto creates this file once
+// and never overwrites it. Replace the body with a call to your delivery
+// client, for example net/smtp or a provider SDK.
+//
+// Delivery is at least once: a failed attempt is retried up to the declared
+// max_attempts and the same attempt.Key is passed every time. Pass it to the
+// transport as its idempotency key so a retry cannot send twice. Return
+// Permanent(err) for a failure retrying cannot fix. Never log the message or
+// the error text; both can carry the recipient and content.
+//
+// Canonical checks restrict this package to the standard library (not os or
+// syscall), its own messages package and third-party delivery clients. The
+// transport settings arrive in settings; do not read the environment.
+func Send(
+	ctx context.Context,
+	settings Settings,
+	attempt Attempt,
+	message messages.Message,
+) error {
+	_, _, _, _ = ctx, settings, attempt, message
+
+	// There is no no-op sender: an unimplemented delivery fails and is
+	// retried, never reported as sent.
+	return errors.New(
+		"{{.Delivery.Name}} delivery requires a Send implementation in " +
+			"internal/senders/{{.Delivery.Name}}/sender.go",
+	)
+}

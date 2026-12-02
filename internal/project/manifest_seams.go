@@ -143,9 +143,10 @@ const (
 
 func (m Manifest) hasSeamDeclarations() bool {
 	if len(m.Tables)+len(m.Queries)+len(m.Ports)+len(m.Models)+
-		len(m.Lookups) != 0 || len(m.Principals) != 0 || m.Auth != nil ||
+		len(m.Lookups) != 0 || len(m.Principals) != 0 ||
+		len(m.Deliveries) != 0 || m.Auth != nil ||
 		m.Authored != nil || m.Memberships != nil ||
-		m.Database.RuntimeRole != "" {
+		len(m.Integrations) != 0 || m.Database.RuntimeRole != "" {
 		return true
 	}
 
@@ -170,7 +171,7 @@ func (o Operation) usesSeams() bool {
 		o.Output != "" || o.Input != "" || len(o.Query) != 0 ||
 		len(o.Path) != 0 || o.Scope != "" || o.Lookup != "" ||
 		o.RateLimit != "" || o.Auth != "" || o.Principal != "" ||
-		o.Trust != "" ||
+		o.Trust != "" || o.Wire != "" ||
 		o.Stream != nil || o.Schedule != "" || o.ServiceRole != ""
 }
 
@@ -231,6 +232,10 @@ func validateSeams(m Manifest) error {
 		return err
 	}
 
+	if err := validateIntegrations(m); err != nil {
+		return err
+	}
+
 	for _, operation := range m.Operations {
 		if err := operation.validateSeams(m, ports, models); err != nil {
 			return fmt.Errorf("operation %s: %w", operation.ID(), err)
@@ -246,6 +251,10 @@ func validateSeams(m Manifest) error {
 	}
 
 	if err := validateSystem(m, tables, models); err != nil {
+		return err
+	}
+
+	if err := validateDeliveries(m, models); err != nil {
 		return err
 	}
 
@@ -639,6 +648,10 @@ func (o Operation) validateSeams(
 		return fmt.Errorf("body must be authored or generated")
 	}
 
+	if err := o.validateWire(m); err != nil {
+		return err
+	}
+
 	if err := o.validatePath(); err != nil {
 		return err
 	}
@@ -659,6 +672,10 @@ func (o Operation) validateSeams(
 
 	if o.Principal != "" && o.Trust == "" {
 		return fmt.Errorf("principal requires scope = \"enroll\"")
+	}
+
+	if o.isIntegration() {
+		return o.validateIntegrationOperation(m, ports, models)
 	}
 
 	if o.isMachine() {
