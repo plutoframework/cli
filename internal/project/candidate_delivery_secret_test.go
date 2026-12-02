@@ -320,10 +320,15 @@ func secretApplication(t *testing.T, worker bool) string {
 	if output, err := offlineGo(
 		t, root, append([]string{"list", "-deps"}, packages...)...,
 	); err != nil {
-		t.Skipf(
-			"candidate modules are not in the local module cache: %s",
-			strings.TrimSpace(output),
-		)
+		const reason = "candidate modules are not in the local module cache: %s"
+
+		// The candidate profile must prove these tests ran, so a missing
+		// module is a failure there instead of a skip.
+		if os.Getenv("PLUTO_CLI_CANDIDATE_PROFILE") == "1" {
+			t.Fatalf(reason, strings.TrimSpace(output))
+		}
+
+		t.Skipf(reason, strings.TrimSpace(output))
 	}
 
 	return root

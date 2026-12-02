@@ -107,8 +107,8 @@ Authored seams (candidate): declare, then write only authored role files.
   stored as plaintext JSON until pruned, so prune finished `delivery.*` rows to
   your retention policy. Tests: assert queued messages with
   `scopetest.Queued[M](ctx, pool, "<name>")` (secret fields come back sealed)
-  and drive `delivery/<name>.NewHandler(recorder)` through a `jobs.Worker` with
-  an in-memory store for retries.
+  and drive `delivery/<name>.NewHandler([key,] recorder)` through a
+  `jobs.Worker` with an in-memory store for retries.
 - Authentication events: `[auth.events] operation = "<group>.<Action>"` names
   an authored write (input model exactly `event:string`, no response, no
   endpoint/job/agent; every `[[roles]]` must hold its permission). Generated
