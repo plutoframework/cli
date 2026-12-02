@@ -12,10 +12,10 @@ go vet ./...
 # generated applications and takes about 510s on an idle host, so Go's default
 # 10m test timeout is too tight under load. With the candidate profile
 # environment (sibling sources and a database) the same suite also runs the
-# candidate end-to-end tests and takes about 2250s. The explicit 38m timeout
+# candidate end-to-end tests and takes about 2250s. The explicit 44m timeout
 # leaves headroom for that run; raise it if the suite grows, or override it
 # per run with PLUTO_TEST_TIMEOUT.
-timeout="${PLUTO_TEST_TIMEOUT:-38m}"
+timeout="${PLUTO_TEST_TIMEOUT:-44m}"
 if command -v mise >/dev/null 2>&1; then
   runner="mise exec --"
 else
