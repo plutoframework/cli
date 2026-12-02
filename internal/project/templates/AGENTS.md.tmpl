@@ -83,7 +83,7 @@ Authored seams (candidate): declare, then write only authored role files.
   the open transaction; tenant and attempts come from the declaration.
 - Outbound messages (email, SMS): declare `[[deliveries]]` with `name`,
   `message` (a `[[models]]` id), a finite `max_attempts` (1..100) and optional
-  `settings`. A write body queues it in its open transaction with
+  `settings` and `secrets`. A write body queues it in its open transaction with
   `tx.Notify<Name>(ctx, messages.Message{...})`: the tenant is the
   transaction's, never an argument, and a rolled-back write leaves no job.
   The sender is `internal/senders/<name>/sender.go`, `func Send(ctx, settings,
@@ -97,12 +97,18 @@ Authored seams (candidate): declare, then write only authored role files.
   once: failures retry up to `max_attempts`, and `attempt.Key` is the same on
   every attempt, so pass it to the provider as its idempotency key. Return
   `senders.Permanent(err)` to stop retrying. Never log a message or a
-  transport error. Messages are stored in plaintext in `pluto_jobs` until
-  pruned in this phase: put no password, code or token in one (sealing secret
-  fields is deferred), and prune finished `delivery.*` rows to your retention
-  policy. Tests: assert queued messages with `scopetest.Queued[M](ctx, pool,
-  "<name>")` and drive `delivery/<name>.NewHandler(recorder)` through a
-  `jobs.Worker` with an in-memory store for retries.
+  transport error. Name password, code and token fields in `secrets` (string
+  or hex message fields): `Notify<Name>` seals them with AES-256-GCM before the
+  `pluto_jobs` row is inserted and the generated worker opens them just before
+  `Send`, so the sender still gets the plain typed message. The key is
+  `<PREFIX>DELIVERY_<NAME>_SEAL_KEY` (32 random bytes, base64), shared by the
+  API and the worker and read only by generated code; a missing key fails the
+  write and worker start, never stores plaintext. Fields not in `secrets` are
+  stored as plaintext JSON until pruned, so prune finished `delivery.*` rows to
+  your retention policy. Tests: assert queued messages with
+  `scopetest.Queued[M](ctx, pool, "<name>")` (secret fields come back sealed)
+  and drive `delivery/<name>.NewHandler(recorder)` through a `jobs.Worker` with
+  an in-memory store for retries.
 - Authentication events: `[auth.events] operation = "<group>.<Action>"` names
   an authored write (input model exactly `event:string`, no response, no
   endpoint/job/agent; every `[[roles]]` must hold its permission). Generated

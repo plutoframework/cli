@@ -18,17 +18,27 @@ import (
 //
 // Delivery is at least once. A failed send is retried by pluto-jobs until the
 // declared finite max_attempts, with the same idempotency key on every
-// attempt. It is never exactly once. This phase stores the message in
-// plaintext in the job row; sealing secret fields is deferred work.
+// attempt. It is never exactly once.
+//
+// A message field named in secrets is sealed at rest. The generated enqueue
+// seals it with AES-256-GCM before the job row is inserted and the generated
+// worker opens it just before it calls the authored sender, so the stored
+// payload never holds the plaintext. The key comes from the environment,
+// read by generated code only, and no sealed or plain value is ever logged.
 
 const (
 	deliveryKindPrefix = "delivery."
 	deliveryEnvPrefix  = "DELIVERY_"
 
+	// deliverySealSetting is the reserved environment setting that carries
+	// the sealing key of a delivery with secret fields.
+	deliverySealSetting = "seal_key"
+
 	maxDeliveryName     = 24
 	maxDeliveryAttempts = 100
 	maxDeliverySettings = 16
 	maxDeliverySetting  = 32
+	maxDeliverySecrets  = 16
 )
 
 var deliverySettingName = regexp.MustCompile(`^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$`)
@@ -51,6 +61,20 @@ type Delivery struct {
 	// generated wiring and handed to the sender; the sender never reads the
 	// environment.
 	Settings []string `toml:"settings,omitempty"`
+
+	// Secrets names the message fields that carry secrets, for example a
+	// password, one-time code or token. Each must be a string or hex field
+	// of the message model. The generated enqueue seals them before the job
+	// row is inserted and the generated worker opens them just before the
+	// authored sender runs. The sealing key is read from
+	// <PREFIX>DELIVERY_<NAME>_SEAL_KEY: a base64 encoded 32-byte key.
+	Secrets []string `toml:"secrets,omitempty"`
+}
+
+// SealEnv is the environment variable suffix of the sealing key, after the
+// project environment prefix. Only a delivery with secrets reads it.
+func (d Delivery) SealEnv() string {
+	return d.SettingEnv(deliverySealSetting)
 }
 
 // JobKind is the pluto-jobs kind of the delivery.
@@ -88,6 +112,11 @@ type deliveryView struct {
 	Time        bool
 	JSON        bool
 	Settings    []deliverySetting
+
+	// Secrets are the message fields sealed at rest, in declaration order;
+	// SealEnv is the environment variable of their key.
+	Secrets []SeamModelField
+	SealEnv string
 }
 
 // DeliveryViews resolves every declaration against its message model.
@@ -141,6 +170,18 @@ func (m Manifest) DeliveryViews() ([]deliveryView, error) {
 			view.JSON = view.JSON || field.GoType == "json.RawMessage"
 		}
 
+		for _, secret := range delivery.Secrets {
+			for _, field := range view.Fields {
+				if field.Name == secret {
+					view.Secrets = append(view.Secrets, field)
+				}
+			}
+		}
+
+		if len(view.Secrets) > 0 {
+			view.SealEnv = delivery.SealEnv()
+		}
+
 		for _, setting := range delivery.Settings {
 			view.Settings = append(view.Settings, deliverySetting{
 				Name:   setting,
@@ -159,6 +200,19 @@ func (m Manifest) DeliveryViews() ([]deliveryView, error) {
 // use it to render the delivery seam.
 func (m Manifest) HasDeliveries() bool {
 	return len(m.Deliveries) > 0
+}
+
+// HasDeliverySecrets reports whether any delivery seals secret message
+// fields at rest; templates use it to render the sealing package and key
+// wiring.
+func (m Manifest) HasDeliverySecrets() bool {
+	for _, delivery := range m.Deliveries {
+		if len(delivery.Secrets) > 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 // validateDeliveries checks every declaration with a specific diagnostic.
@@ -244,7 +298,74 @@ func (d Delivery) validate(models map[string]Model) error {
 		)
 	}
 
+	if err := d.validateSecrets(models[d.Message]); err != nil {
+		return err
+	}
+
 	return d.validateSettings()
+}
+
+// validateSecrets checks that every secret names a distinct string or hex
+// field of the message model. Only those fields are sealed as text; sealing
+// any other type would change the typed message the sender receives.
+func (d Delivery) validateSecrets(model Model) error {
+	if len(d.Secrets) == 0 {
+		return nil
+	}
+
+	if len(d.Secrets) > maxDeliverySecrets {
+		return fmt.Errorf("at most %d secrets", maxDeliverySecrets)
+	}
+
+	types := map[string]string{}
+
+	for _, field := range model.Fields {
+		match := modelField.FindStringSubmatch(field)
+		if match != nil {
+			types[match[1]] = match[2]
+		}
+	}
+
+	seen := map[string]bool{}
+
+	for _, secret := range d.Secrets {
+		kind, ok := types[secret]
+		if !ok {
+			return fmt.Errorf(
+				"secret %q is not a field of message model %s",
+				secret,
+				d.Message,
+			)
+		}
+
+		if kind != "string" && kind != "hex" {
+			return fmt.Errorf(
+				"secret %q has type %s: only string and hex message "+
+					"fields can be sealed",
+				secret,
+				kind,
+			)
+		}
+
+		if seen[secret] {
+			return fmt.Errorf("secret %q is repeated", secret)
+		}
+
+		seen[secret] = true
+	}
+
+	for _, setting := range d.Settings {
+		if setting == deliverySealSetting {
+			return fmt.Errorf(
+				"setting %q is reserved: the sealing key of a delivery "+
+					"with secrets is read from <PREFIX>%s",
+				setting,
+				d.SealEnv(),
+			)
+		}
+	}
+
+	return nil
 }
 
 func (d Delivery) validateSettings() error {

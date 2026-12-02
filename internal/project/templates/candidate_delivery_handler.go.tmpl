@@ -6,6 +6,9 @@ import (
 
 	jobs "github.com/plutoframework/pluto-jobs"
 
+{{- if .Delivery.Secrets}}
+	"{{.Module}}/internal/deliveryseal"
+{{- end}}
 	messages "{{.Module}}/internal/messages/{{.Delivery.Name}}"
 	senders "{{.Module}}/internal/senders/{{.Delivery.Name}}"
 )
@@ -17,15 +20,34 @@ const Kind jobs.Kind = {{q .Delivery.Kind}}
 // other budget is rejected.
 const MaxAttempts = {{.Delivery.MaxAttempts}}
 
+{{- if .Delivery.Secrets}}
+
+// ErrOpen reports that a secret field of a stored message could not be opened:
+// it was not sealed under this delivery's key, or the key is wrong. The
+// message never reaches the sender and the delivery is not retried. The error
+// carries neither a field value nor the key.
+var ErrOpen = errors.New("delivery: a secret field could not be opened")
+{{- end}}
+
 // Send transmits one decoded message. The generated wiring binds the authored
 // sender and its environment settings; a test binds a recorder.
 type Send func(context.Context, senders.Attempt, messages.Message) error
 
 // NewHandler decodes the typed message of a delivery job strictly and calls
 // send. The job id is the idempotency key: it is stable across every attempt.
-// A failed send is retried by the worker until MaxAttempts, then stops. This
-// handler never logs the message or the sender's error text.
-func NewHandler(send Send) (jobs.Handler, error) {
+// A failed send is retried by the worker until MaxAttempts, then stops.
+{{- if .Delivery.Secrets}} The secret
+// fields are stored sealed; the handler opens them with key just before it
+// calls send, so the sender receives the plain typed message. A field that
+// does not open stops the delivery without calling send.
+{{- end}} This handler never logs the message, sealed or plain, or the
+// sender's error text.
+func NewHandler(
+{{- if .Delivery.Secrets}}
+	key deliveryseal.Key,
+{{- end}}
+	send Send,
+) (jobs.Handler, error) {
 	if send == nil {
 		return nil, jobs.ErrInvalid
 	}
@@ -44,7 +66,20 @@ func NewHandler(send Send) (jobs.Handler, error) {
 			delivery jobs.Delivery,
 			message messages.Message,
 		) error {
-			err := send(ctx, senders.Attempt{
+{{- range .Delivery.Secrets}}
+			opened{{.GoName}}, err := deliveryseal.Open(
+				key,
+				string(Kind),
+				{{q .Name}},
+				message.{{.GoName}},
+			)
+			if err != nil {
+				return jobs.Permanent(ErrOpen)
+			}
+
+			message.{{.GoName}} = opened{{.GoName}}
+{{end}}
+			{{if .Delivery.Secrets}}err = {{else}}err := {{end}}send(ctx, senders.Attempt{
 				Key:         delivery.ID,
 				Number:      delivery.Attempt,
 				MaxAttempts: delivery.MaxAttempts,

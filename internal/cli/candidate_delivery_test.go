@@ -37,7 +37,7 @@ fields = ["email:string"]
 
 [[models]]
 id = "notes.Welcome"
-fields = ["recipient:string"]
+fields = ["recipient:string", "code:string"]
 
 [[operations]]
 group = "notes"
@@ -57,6 +57,7 @@ name = "welcome"
 message = "notes.Welcome"
 max_attempts = 3
 settings = ["smtp_addr"]
+secrets = ["code"]
 
 [authored]
 `
@@ -164,6 +165,7 @@ func TestCandidateBlueprintCreatesTheDeliverySeam(t *testing.T) {
 		"internal/senders/welcome/sender.go",
 		"internal/delivery/welcome/handler_gen.go",
 		"internal/app/candidate_delivery_gen.go",
+		"internal/deliveryseal/seal_gen.go",
 	}
 
 	for _, path := range created {
@@ -183,6 +185,20 @@ func TestCandidateBlueprintCreatesTheDeliverySeam(t *testing.T) {
 	for _, path := range created {
 		if _, err := os.Stat(filepath.Join(root, path)); err != nil {
 			t.Fatalf("blueprint did not create %s: %v", path, err)
+		}
+	}
+
+	// The sealing package and the sealing enqueue and handler are managed
+	// files: canonical inspection reports nothing against them.
+	managed := map[string]bool{"internal/scope/delivery_gen.go": true}
+	for _, path := range created {
+		managed[path] = true
+	}
+
+	for _, diagnostic := range project.InspectArchitecture(root).Diagnostics {
+		if managed[diagnostic.File] &&
+			diagnostic.File != "internal/senders/welcome/sender.go" {
+			t.Fatalf("managed delivery file refused: %+v", diagnostic)
 		}
 	}
 

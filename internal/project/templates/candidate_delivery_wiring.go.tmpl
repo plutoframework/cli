@@ -12,6 +12,9 @@ import (
 {{if .DeliveryEnv -}}
 	"{{.Module}}/internal/config"
 {{end -}}
+{{if .Manifest.HasDeliverySecrets -}}
+	"{{.Module}}/internal/deliveryseal"
+{{end -}}
 {{- range .Deliveries}}
 	{{.Name}}delivery "{{$.Module}}/internal/delivery/{{.Name}}"
 	{{.Name}}messages "{{$.Module}}/internal/messages/{{.Name}}"
@@ -48,6 +51,21 @@ func candidateDeliverySetting(delivery, key string) (string, error) {
 	return value, nil
 }
 {{end}}
+{{- if .Manifest.HasDeliverySecrets}}
+// candidateDeliveryKey reads and parses the sealing key of a delivery with
+// secret fields. The error names the variable, never the key.
+func candidateDeliveryKey(delivery, key string) (deliveryseal.Key, error) {
+	sealing, err := deliveryseal.ParseKey(os.Getenv(config.Prefix + key))
+	if err != nil {
+		return deliveryseal.Key{}, errors.New(
+			"delivery " + delivery + ": " + config.Prefix + key +
+				" must be a base64 encoded 32-byte key",
+		)
+	}
+
+	return sealing, nil
+}
+{{end}}
 {{- range .Deliveries}}{{$name := .Name}}
 func bindCandidate{{.GoName}}Delivery(
 	handlers map[jobs.Kind]jobs.Handler,
@@ -69,7 +87,17 @@ func bindCandidate{{.GoName}}Delivery(
 {{- else}}
 	settings := {{.Name}}senders.Settings{}
 {{end}}
+{{- if .Secrets}}
+	key, err := candidateDeliveryKey({{q .Name}}, {{q .SealEnv}})
+	if err != nil {
+		return err
+	}
+
+{{end}}
 	handler, err := {{.Name}}delivery.NewHandler(
+{{- if .Secrets}}
+		key,
+{{- end}}
 		func(
 			ctx context.Context,
 			attempt {{.Name}}senders.Attempt,

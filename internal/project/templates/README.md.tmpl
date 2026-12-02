@@ -52,8 +52,10 @@ use
 {{.Prefix}}JOB_<UPPER_GROUP>_<UPPER_ACTION>_CREDENTIAL.
 {{- if .Manifest.HasDeliveries}} Outbound delivery transport settings use
 {{.Prefix}}DELIVERY_<UPPER_NAME>_<UPPER_SETTING>, read by the generated worker
-only; delivery is at least once and messages are stored in plaintext in
-pluto_jobs until pruned.
+only; delivery is at least once. Message fields declared in `secrets` are
+sealed at rest with the key in {{.Prefix}}DELIVERY_<UPPER_NAME>_SEAL_KEY (32
+random bytes, base64); other fields are stored in plaintext in pluto_jobs until
+pruned.
 {{- end}} Never put secrets in
 metadata,
 model prompts, queue payload authority fields or source code. HTTP bearer/cookie
