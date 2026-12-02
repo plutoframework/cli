@@ -54,7 +54,7 @@ func invoke(t *testing.T, dir string, args ...string) (string, error) {
 	)
 	command.SetArgs(args)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	err := command.ExecuteContext(ctx)
@@ -81,7 +81,7 @@ func external(t *testing.T, dir, name string, args ...string) string {
 		defer lintMu.Unlock()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	command := exec.CommandContext(ctx, name, args...)

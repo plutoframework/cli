@@ -54,8 +54,11 @@ func TestCandidateTenantOIDCEndToEnd(t *testing.T) {
 			"PLUTO_CLI_TEST_DATABASE_URL")
 	}
 
+	// t.Setenv forbids parallel tests, so only the pinned lane runs alone.
 	if pinned {
 		t.Setenv("GOFLAGS", "-mod=mod")
+	} else {
+		t.Parallel()
 	}
 
 	root := temporary(t)

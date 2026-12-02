@@ -130,6 +130,8 @@ func systemApp(t *testing.T) string {
 }
 
 func TestCandidateSystemSeamEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	root := systemApp(t)
 
 	source, err := os.ReadFile("testdata/candidate_system_runtime.go.tmpl")

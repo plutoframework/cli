@@ -114,6 +114,8 @@ func gatewayApp(t *testing.T) string {
 }
 
 func TestCandidateGatewayEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	root := gatewayApp(t)
 
 	for fixture, target := range map[string]string{

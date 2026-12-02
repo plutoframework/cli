@@ -146,6 +146,8 @@ func deviceApp(t *testing.T) string {
 // limits through the real HTTP handler, and negative fixtures prove authored
 // code cannot forge delegation metadata or bypass the scope check.
 func TestCandidateDeviceEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	root := deviceApp(t)
 
 	// The managed output names the declared scopes and nothing else.

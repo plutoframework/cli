@@ -121,6 +121,8 @@ func tenantJobsApp(t *testing.T) string {
 }
 
 func TestCandidateTenantJobsEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	root := tenantJobsApp(t)
 
 	// The system runtime fixture supplies the real sessions and a runtime
