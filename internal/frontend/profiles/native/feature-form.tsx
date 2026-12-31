@@ -3,13 +3,16 @@ import type { FailureKind } from "@plutoframework/frontend/actions";
 import { useId, useRef, useState } from "react";
 
 type Props = {
-  onSubmit?: (value: { title: string }) => Promise<void>;
+  onSubmit?: (
+    value: { title: string },
+    context: { readonly signal: AbortSignal },
+  ) => Promise<void>;
   scope?: string;
   classifyError?: (error: unknown) => FailureKind;
 };
 
 export function <%.Symbol%>(props: Props) {
-  return <FormContents key={props.scope ?? "catalog"} {...props} />;
+  return <FormContents key={props.scope} {...props} />;
 }
 
 function FormContents({ onSubmit, scope, classifyError }: Props) {
@@ -17,8 +20,8 @@ function FormContents({ onSubmit, scope, classifyError }: Props) {
   const formRef = useRef<HTMLFormElement>(null);
   const action = useActions<{ title: string }, void>({
     scope: scope ?? "catalog",
-    execute: async (value) => {
-      await onSubmit?.(value);
+    execute: async (value, context) => {
+      await onSubmit?.(value, context);
     },
     ...(classifyError ? { classifyError } : {}),
     confirm: () => {
