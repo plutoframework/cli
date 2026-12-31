@@ -111,6 +111,12 @@ Pass a scope derived from actor/session/tenant (and resource when applicable),
 or remount the form with that scope as its key; scope changes clear old input
 and fence late completion. Existing authored forms are never silently migrated.
 
+The form passes the action executor's `AbortSignal` to
+`onSubmit(value, { signal })`. Forward it to the feature's transport to cancel
+pending work when the scope changes or the form unmounts. Handlers that only
+take `value` still work. An abort does not tell you whether the server applied
+the change, so verify the outcome before retrying.
+
 Unknown failures keep the form locked until the host verifies the result. A
 `classifyError` callback may return `rejected` only for definite server refusal;
 it then permits correction/retry. Timeout or disconnect does not prove rollback.

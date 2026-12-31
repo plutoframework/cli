@@ -1,20 +1,19 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { <%.Symbol%> } from "./<%.Symbol%>";
 
 test("submits input through the feature callback and clears successful input", async () => {
-  const onSubmit = vi.fn().mockResolvedValue(undefined);
+  const titles: string[] = [];
+  const onSubmit = async (value: { title: string }) => {
+    titles.push(value.title);
+  };
   const user = userEvent.setup();
   render(<<%.Symbol%> onSubmit={onSubmit} scope="test" />);
   await user.type(screen.getByLabelText("Title"), "  Field equipment  ");
   await user.click(screen.getByRole("button", { name: "Continue" }));
-  await waitFor(() =>
-    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({
-      title: "Field equipment",
-    }),
-  );
-  expect(screen.getByLabelText("Title")).toHaveValue("");
+  await waitFor(() => expect(screen.getByLabelText("Title")).toHaveValue(""));
+  expect(titles).toEqual(["Field equipment"]);
 });
 
 test("uncertain callbacks preserve input and block blind retry", async () => {
@@ -50,18 +49,53 @@ test("acknowledges immediately and blocks duplicate submits while the response i
 });
 
 
-test("scope changes discard old input and ignore late completions", async () => {
-  let finish!: () => void;
-  const onSubmit = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
-  const user = userEvent.setup();
-  const view = render(<<%.Symbol%> onSubmit={onSubmit} scope="old" />);
-  await user.type(screen.getByLabelText("Title"), "Private old tenant input");
-  await user.click(screen.getByRole("button", { name: "Continue" }));
-  view.rerender(<<%.Symbol%> onSubmit={onSubmit} scope="new" />);
-  await waitFor(() => expect(screen.getByLabelText("Title")).toHaveValue(""));
-  finish();
-  expect(screen.queryByText("Your action completed.")).not.toBeInTheDocument();
-});
+test.each(["scope change", "disconnect", "unmount"])(
+  "%s aborts the pending callback and fences late success",
+  async (transition) => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const onSubmit = vi.fn(
+      (_value: { title: string }, _context: { signal: AbortSignal }) => pending,
+    );
+    const user = userEvent.setup();
+    const view = render(<<%.Symbol%> onSubmit={onSubmit} scope="catalog" />);
+    await user.type(screen.getByLabelText("Title"), "Old input");
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledExactlyOnceWith(
+        { title: "Old input" },
+        { signal: expect.any(AbortSignal) },
+      ),
+    );
+    const signal = onSubmit.mock.calls[0]?.[1].signal;
+    expect(signal?.aborted).toBe(false);
+
+    if (transition === "unmount") {
+      view.unmount();
+    } else {
+      view.rerender(
+        transition === "disconnect" ? (
+          <<%.Symbol%> />
+        ) : (
+          <<%.Symbol%> onSubmit={onSubmit} scope="new" />
+        ),
+      );
+      expect(screen.getByLabelText("Title")).toHaveValue("");
+      await user.type(screen.getByLabelText("Title"), "New input");
+    }
+    expect(signal?.aborted).toBe(true);
+    await act(async () => {
+      finish();
+      await pending;
+    });
+    if (transition !== "unmount") {
+      expect(screen.getByLabelText("Title")).toHaveValue("New input");
+      expect(screen.queryByText("Your action completed.")).not.toBeInTheDocument();
+    }
+  },
+);
 
 test("definite rejection preserves input and allows correction", async () => {
   const onSubmit = vi.fn().mockRejectedValue(new Error("Rejected"));
