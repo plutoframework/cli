@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/plutoframework/cli/internal/project"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestFrontendWizardReusesRawCommands(t *testing.T) {
@@ -124,4 +127,106 @@ func TestFrontendWizardPreservesRegistry(t *testing.T) {
 		manifest.Frontend.Components[0].From != "company/panel" {
 		t.Fatalf("lost registry: %v", err)
 	}
+}
+
+func TestFrontendWizardDiscoversLocalComponents(t *testing.T) {
+	t.Setenv("CI", "")
+
+	root := registryApp(t)
+	putRegistry(t, root, "registry.toml", `schema_version=1
+[[items]]
+name="panel"
+profiles=["native","heroui-v3"]
+files=[{source="panel.tsx.tmpl",target="components/<%.Symbol%>.tsx"}]
+[[items]]
+name="other"
+profiles=["shadcn"]
+files=[{source="panel.tsx.tmpl",target="components/<%.Symbol%>.tsx"}]
+`)
+
+	before := snapshot(t, root)
+	raw := mustInvoke(
+		t, root, "frontend", "add", "component", "review",
+		"--from=company/panel", "--no-install", "--dry-run",
+	)
+
+	var output bytes.Buffer
+
+	options := Options{
+		Directory: filepath.Join(root, "web"),
+		In:        strings.NewReader(""),
+		Out:       &output,
+		Err:       &output,
+		terminal: func(io.Reader, io.Writer) bool {
+			return true
+		},
+		wizard: func(
+			_ context.Context,
+			_ io.Reader,
+			_ io.Writer,
+			m wizardModel,
+		) (wizardModel, error) {
+			m = wizardKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+			m = wizardKey(m, tea.KeyMsg{Type: tea.KeyUp})
+
+			view := m.View()
+			if !strings.Contains(view, "> company/panel [heroui-v3]") ||
+				strings.Contains(view, "company/other") {
+				t.Fatal(view)
+			}
+
+			m.height = 17
+			if view := m.View(); !strings.Contains(view, "> company/panel") ||
+				strings.Contains(view, "  Form") {
+				t.Fatal(view)
+			}
+
+			return acceptWizard(t, m, map[string]string{
+				"dry-run":    "true",
+				"no-install": "true",
+			}), nil
+		},
+	}
+
+	run := func() error {
+		cmd := New(options)
+		cmd.SetArgs([]string{
+			"frontend", "add", "component", "review", "--interactive",
+		})
+
+		return cmd.ExecuteContext(context.Background())
+	}
+	if err := run(); err != nil {
+		t.Fatal(err, output.String())
+	}
+
+	if !strings.Contains(output.String(), "'--from=company/panel'") ||
+		strings.Contains(output.String(), "--kind") ||
+		!strings.HasSuffix(output.String(), raw) {
+		t.Fatalf("wizard %q, raw %q", output.String(), raw)
+	}
+
+	assertUnchanged(t, before, snapshot(t, root))
+
+	options.wizard = func(
+		_ context.Context, _ io.Reader, _ io.Writer, m wizardModel,
+	) (wizardModel, error) {
+		return wizardKey(m, tea.KeyMsg{Type: tea.KeyEsc}), nil
+	}
+
+	if err := run(); err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("cancel: %v", err)
+	}
+
+	assertUnchanged(t, before, snapshot(t, root))
+
+	putRegistry(t, root, "registry.toml", "schema_version=2\n")
+
+	before = snapshot(t, root)
+	if err := run(); err == nil ||
+		!strings.Contains(err.Error(), "schema_version") {
+		t.Fatalf("malformed registry: %v", err)
+	}
+
+	assertUnchanged(t, before, snapshot(t, root))
 }
