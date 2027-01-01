@@ -2,7 +2,9 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 
+	"github.com/plutoframework/cli/internal/frontend"
 	"github.com/plutoframework/cli/internal/project"
 
 	"github.com/spf13/cobra"
@@ -46,11 +48,14 @@ func frontendMenu(kind string) wizardModel {
 
 func frontendForm(
 	model wizardModel,
+	root string,
 	m project.Manifest,
 	found bool,
 	cmd *cobra.Command,
 	args []string,
-) wizardModel {
+) (wizardModel, error) {
+	var local []string
+
 	model.title = "Build your frontend"
 	if m.Frontend != nil {
 		model.context += " / UI: " + m.Frontend.UI
@@ -147,22 +152,53 @@ func frontendForm(
 				"Lowercase kebab-case, for example purchase-form.",
 				argAt(args, 0, ""),
 			),
-			choiceField(
-				"kind",
-				"Component kind",
-				"Automatically adds required controls for your saved UI "+
-					"library.",
-				seed(cmd, "kind", "form"),
-				wizardChoice{
-					"Form",
-					"form",
-				},
-				wizardChoice{"Button", "button"},
-				wizardChoice{"Input", "input"},
-				wizardChoice{"Card", "card"},
-				wizardChoice{"Dialog", "dialog"},
-			),
 		}
+
+		if source := seed(cmd, "from", ""); source != "" {
+			if cmd.Flags().Changed("kind") {
+				return model, fmt.Errorf(
+					"--from and --kind are mutually exclusive",
+				)
+			}
+
+			model.context += " / registry: " + source
+
+			break
+		}
+
+		kind := choiceField(
+			"kind",
+			"Component kind",
+			"Choose a built-in or a local item for your saved UI library.",
+			seed(cmd, "kind", "form"),
+			wizardChoice{"Form", "form"},
+			wizardChoice{"Button", "button"},
+			wizardChoice{"Input", "input"},
+			wizardChoice{"Card", "card"},
+			wizardChoice{"Dialog", "dialog"},
+		)
+
+		if m.Frontend != nil && len(m.Frontend.Registries) > 0 {
+			var err error
+
+			local, err = frontend.CompatibleRegistryItems(root, m)
+			if err != nil {
+				return model, err
+			}
+
+			if slices.Contains(local, kind.value) {
+				return model, fmt.Errorf("use --from for a registry item")
+			}
+
+			for _, ref := range local {
+				kind.choices = append(kind.choices, wizardChoice{
+					label: ref + " [" + m.Frontend.UI + "] (local)",
+					value: ref,
+				})
+			}
+		}
+
+		model.fields = append(model.fields, kind)
 	default:
 		model.fields = []wizardField{
 			choiceField(
@@ -174,11 +210,6 @@ func frontendForm(
 				wizardChoice{"Authentication", "auth"},
 			),
 		}
-	}
-
-	if model.kind == "frontend-component" && seed(cmd, "from", "") != "" {
-		model.fields = model.fields[:1]
-		model.context += " / registry: " + seed(cmd, "from", "")
 	}
 
 	model.fields = append(
@@ -253,7 +284,12 @@ func frontendForm(
 				return nil, fmt.Errorf("run pluto frontend init first")
 			}
 
-			if source := seed(cmd, "from", ""); source != "" {
+			source := seed(cmd, "from", "")
+			if slices.Contains(local, v["kind"]) {
+				source = v["kind"]
+			}
+
+			if source != "" {
 				if !project.FrontendName(v["name"]) {
 					return nil, fmt.Errorf(
 						"component name must be lowercase kebab-case",
@@ -299,5 +335,5 @@ func frontendForm(
 		), nil
 	}
 
-	return model
+	return model, nil
 }

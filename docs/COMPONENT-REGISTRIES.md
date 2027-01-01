@@ -99,10 +99,14 @@ migration; no automatic update/overwrite command is provided.
 Local registries support native, heroui-v3 and shadcn profile variants. They extend
 these profiles with custom compositions; arbitrary new UI-library profiles,
 remote/published packs, shadcn registry imports and custom input schemas are future
-work. Registry installation currently uses the raw CLI; the existing wizard still
-offers built-in kinds. List the registry and pass --from explicitly. Use
---interactive with --from to prefill a registry choice and enter its name. Built-ins can
-also be requested as --from pluto/button, etc.; pluto is a reserved namespace.
+work.
+
+Run `pluto frontend add component` in a terminal to enter a name and choose
+a component. After the built-in kinds, the wizard lists local items that support
+the saved UI profile, for example `company/approval-panel [heroui-v3] (local)`.
+The first part of the reference identifies the configured registry. Choose
+**Preview only** to see the same file plan as the raw command with `--from`
+and `--dry-run`. To preselect an item, use `--interactive` with `--from`.
 
 All source paths remain inside the configured registry, output paths remain inside
 the new feature, and symlinks/traversal are refused. Existing authored files are

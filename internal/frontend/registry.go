@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"text/template"
@@ -177,6 +178,30 @@ func sortedRegistryNames(values map[string]project.ComponentRegistry) []string {
 	return names
 }
 
+// CompatibleRegistryItems lists local references for the saved UI profile.
+// AddRegistry checks the selected item and its dependencies again on dispatch.
+func CompatibleRegistryItems(
+	root string,
+	m project.Manifest,
+) ([]string, error) {
+	entries, err := registryEntries(root, m)
+	if err != nil {
+		return nil, err
+	}
+
+	var refs []string
+
+	for ref, entry := range entries {
+		if slices.Contains(entry.item.Profiles, m.Frontend.UI) {
+			refs = append(refs, ref)
+		}
+	}
+
+	sort.Strings(refs)
+
+	return refs, nil
+}
+
 func Components(root string, m project.Manifest) ([]string, error) {
 	entries, err := registryEntries(root, m)
 	if err != nil {
@@ -275,12 +300,7 @@ func AddRegistry(
 			return fmt.Errorf("registry item not found: %s", ref)
 		}
 
-		supported := false
-		for _, ui := range entry.item.Profiles {
-			supported = supported || ui == f.UI
-		}
-
-		if !supported {
+		if !slices.Contains(entry.item.Profiles, f.UI) {
 			return fmt.Errorf("registry item %s does not support %s", ref, f.UI)
 		}
 

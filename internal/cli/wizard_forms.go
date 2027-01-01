@@ -75,7 +75,7 @@ func wizardForm(
 	}
 
 	if strings.HasPrefix(kind, "frontend-") {
-		_, manifest, err := project.DiscoverAny(options.Directory)
+		root, manifest, err := project.DiscoverAny(options.Directory)
 		if err != nil && kind != "frontend-init" {
 			return model, err
 		}
@@ -87,7 +87,11 @@ func wizardForm(
 			model.context = manifest.Project.Name
 		}
 
-		model = frontendForm(model, manifest, err == nil, cmd, args)
+		model, err = frontendForm(model, root, manifest, err == nil, cmd, args)
+		if err != nil {
+			return model, err
+		}
+
 		model.focus(0)
 
 		return model, nil

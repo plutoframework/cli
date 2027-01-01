@@ -170,15 +170,19 @@ func (m wizardModel) reviewKey(key string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *wizardModel) choose(key string) {
-	f := &m.fields[m.index]
-	current := 0
-
+func (f wizardField) choiceIndex() int {
 	for i, c := range f.choices {
 		if c.value == f.value {
-			current = i
+			return i
 		}
 	}
+
+	return 0
+}
+
+func (m *wizardModel) choose(key string) {
+	f := &m.fields[m.index]
+	current := f.choiceIndex()
 
 	switch key {
 	case "up", "left", "k":
@@ -312,7 +316,11 @@ func (m wizardModel) View() string {
 		)
 
 		if len(f.choices) > 0 {
-			for _, c := range f.choices {
+			rows := max(1, m.height-14)
+			start := max(0, f.choiceIndex()-rows+1)
+
+			end := min(start+rows, len(f.choices))
+			for _, c := range f.choices[start:end] {
 				marker := "  "
 				if c.value == f.value {
 					marker = "> "
